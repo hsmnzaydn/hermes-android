@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tablet.py durum | ekran | goruntu DOSYA | ac PAKET | dokun METIN | yaz METIN | tus back|home | kaydir up|down
+"""tablet.py durum | uyandir | ekran | goruntu DOSYA | ac PAKET | dokun METIN | nokta X Y | yaz METIN | tus back|home | kaydir up|down
 YASAK listesindeki uygulamalarda işlem yapılmaz. Satın alma, silme ve mesaj için önce sahibe sorulur."""
 import base64, json, pathlib, sys, requests
 H = pathlib.Path(__file__).resolve().parent
@@ -21,11 +21,28 @@ def kontrol():
     # /current_app bazı cihazlarda sistem çubuğunu döndürüyor; paket ekran ağacından okunur
     d = cagir("GET", "/screen"); p = paketler((d.get("data") or d).get("tree") or []) - {"com.android.systemui"}
     if not p or not all(map(izinli, p)): sys.exit(f"izinli değil: {sorted(p) or 'ekran okunamadı'}")
+def gez(n):
+    for x in n if isinstance(n, list) else [n]:
+        yield x; yield from gez(x.get("children") or [])
+def dokun(metin):
+    # /tap_text parça eşleşmesiyle sistem çubuğuna dokunabiliyor; yalnız tam ve tek eşleşmeye dokunulur
+    d = cagir("GET", "/screen"); es = [x for x in gez((d.get("data") or d).get("tree") or [])
+        if x.get("packageName") not in (None, "gesture", "com.android.systemui") and metin in (x.get("text"), x.get("contentDescription"))]
+    if len(es) != 1: sys.exit(f"dokunulmadı: '{metin}' için {len(es)} tam eşleşme")
+    l, t, r, b = map(int, es[0]["nodeId"].split("_")[-4:])
+    return cagir("POST", "/tap", x=(l + r) // 2, y=(t + b) // 2)
+# TikTok yalnız kendi hesabımızın onaylı setini paylaşmak için, komuta --tiktok-paylasim yazılınca açılır
+if "--tiktok-paylasim" in sys.argv:
+    sys.argv.remove("--tiktok-paylasim"); YASAK = tuple(y for y in YASAK if y != "musically")
 k, *a = sys.argv[1:] or ["durum"]
 if k == "durum": s = cagir("GET", "/ping")
 elif k == "ac":
     if not izinli(a[0]): sys.exit(f"izinli değil: {a[0]}")
     s = cagir("POST", "/open_app", package=a[0])
+elif k == "uyandir":
+    import time
+    cagir("POST", "/press_key", key="wake"); time.sleep(1)
+    s = cagir("POST", "/swipe", direction="up", distance="long")
 elif k == "tus" and a[0] in ("home", "back"): s = cagir("POST", "/press_key", key=a[0])
 else:
     kontrol()
@@ -34,7 +51,8 @@ else:
         s = cagir("GET", "/screenshot"); d = s.get("data") or s
         i = next((v for v in d.values() if isinstance(v, str) and len(v) > 1000), None)
         if i: pathlib.Path(a[0]).write_bytes(base64.b64decode(i)); s = {"kaydedildi": a[0]}
-    elif k == "dokun": s = cagir("POST", "/tap_text", text=a[0])
+    elif k == "dokun": s = dokun(a[0])
+    elif k == "nokta": s = cagir("POST", "/tap", x=int(a[0]), y=int(a[1]))
     elif k == "yaz": s = cagir("POST", "/type", text=a[0])
     elif k == "kaydir": s = cagir("POST", "/scroll", direction=a[0])
     else: sys.exit(__doc__)
