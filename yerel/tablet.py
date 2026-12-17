@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """tablet.py durum | ekran | goruntu DOSYA | ac PAKET | dokun METIN | yaz METIN | tus back|home | kaydir up|down
-İşlem yalnız IZINLI paketlerde yapılır; sosyal medya, banka, mağaza eklenmez."""
+YASAK listesindeki uygulamalarda işlem yapılmaz. Satın alma, silme ve mesaj için önce sahibe sorulur."""
 import base64, json, pathlib, sys, requests
 H = pathlib.Path(__file__).resolve().parent
-IZINLI = {"com.android.settings", "com.hermesandroid.bridge"}
-IZINLI_ON = ("com.applixus.",)
+ADRES = "http://" + (H / "adres.txt").read_text().strip() + ":8766"
+# Sahip 17.12.2026: tablet bağımsız, bot her uygulamada çalışabilir. Hesap ve para riski olanlar kapalı kalır.
+YASAK = ("musically", "ugc.trill", "tiktok", "instagram", "facebook", "twitter", "pinterest", "reddit",
+         "bank", "banka", "akbank", "garanti", "ziraat", "isbank", "ykb", "papara", "paypal", "wallet", "walletnfcrel",
+         "authenticator", "password", "bitwarden", "keepass")
 S = requests.Session(); S.headers["Authorization"] = "Bearer " + (H / "kod.txt").read_text().strip()
 def cagir(m, yol, **b):
-    x = S.request(m, "http://localhost:8766" + yol, json=b or None, timeout=40)
+    x = S.request(m, ADRES + yol, json=b or None, timeout=40)
     try: return x.json()
     except ValueError: return {"http": x.status_code, "govde": x.text[:200]}
-def izinli(p): return p in IZINLI or p.startswith(IZINLI_ON)
+def izinli(p): return not any(y in p.lower() for y in YASAK)
 def paketler(n):
     if isinstance(n, list): return set().union(*map(paketler, n)) if n else set()
     return ({n["packageName"]} if n.get("packageName") else set()) | paketler(n.get("children") or [])
