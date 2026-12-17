@@ -1,0 +1,5 @@
+venv/
+kod.txt
+*.log
+*.png
+*.pid
