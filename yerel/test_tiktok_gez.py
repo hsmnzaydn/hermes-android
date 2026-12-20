@@ -276,7 +276,9 @@ class AkisTest(unittest.TestCase):
                 mock.patch.object(tg.time, "time", zaman), \
                 mock.patch.object(tg.sys, "argv", argv), \
                 mock.patch("builtins.print", lambda *a, **k: ciktilar.append(a[0])):
-            tg.main()
+            with mock.patch.object(tg, "medya_hazirla") as sessiz:
+                tg.main()
+                sessiz.assert_called_once_with()
         import json
         return yorumlar, json.loads(ciktilar[-1]), begeni_cagrilari
 
