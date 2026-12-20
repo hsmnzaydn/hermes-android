@@ -21,6 +21,11 @@ def kontrol():
     # /current_app bazı cihazlarda sistem çubuğunu döndürüyor; paket ekran ağacından okunur
     d = cagir("GET", "/screen"); p = paketler((d.get("data") or d).get("tree") or []) - {"com.android.systemui"}
     if not p or not all(map(izinli, p)): sys.exit(f"izinli değil: {sorted(p) or 'ekran okunamadı'}")
+def medya_hazirla(paylasim=False):
+    import runpy
+    yol = pathlib.Path.home() / ".applixus/social-pilot/bin/tablet/medya.py"
+    return runpy.run_path(str(yol))["hazirla"](cagir, paylasim)
+
 def gez(n):
     for x in n if isinstance(n, list) else [n]:
         yield x; yield from gez(x.get("children") or [])
@@ -36,13 +41,19 @@ if "--tiktok-paylasim" in sys.argv:
     sys.argv.remove("--tiktok-paylasim"); YASAK = tuple(y for y in YASAK if y != "musically")
 k, *a = sys.argv[1:] or ["durum"]
 if k == "durum": s = cagir("GET", "/ping")
+elif k == "medya":
+    s = {"medya_sifir": medya_hazirla("--paylasim" in a)}
 elif k == "ac":
     if not izinli(a[0]): sys.exit(f"izinli değil: {a[0]}")
+    if a[0] == "com.zhiliaoapp.musically":
+        medya_hazirla(paylasim=True)
     s = cagir("POST", "/open_app", package=a[0])
 elif k == "uyandir":
     import time
     cagir("POST", "/press_key", key="wake"); time.sleep(1)
     s = cagir("POST", "/swipe", direction="up", distance="long")
+elif k == "uyut":
+    s = cagir("POST", "/press_key", key="lock_screen")
 elif k == "tus" and a[0] in ("home", "back"): s = cagir("POST", "/press_key", key=a[0])
 else:
     kontrol()

@@ -10,6 +10,9 @@ package com.hermesandroid.bridge.client
  *
  * The budget is only restored by [reset] (a user-initiated connect) or by
  * [onSessionEnded] for a session that stayed up at least [stableSessionMs].
+ * Exhaustion is not the end for transport failures: [RelayClient] then
+ * falls back to [nextSlowBackoffMs] and keeps dialling until Disconnect.
+ * Auth failures (401/403) stay terminal in [RelayClient] and never do.
  * Merely reaching `onOpen` is NOT enough: a relay that accepts the socket and
  * immediately closes it (wrong pairing code, auth reject) would otherwise
  * refill the budget on every attempt and flap forever.
@@ -47,6 +50,21 @@ class ReconnectPolicy(
         val backoff = baseBackoffMs shl exponent
         return if (backoff <= 0L) maxBackoffMs else backoff.coerceAtMost(maxBackoffMs)
     }
+
+    /**
+     * Backoff for the persistent slow retry that follows fast-budget
+     * exhaustion on a *transport* failure (HTTP 0, timeout, refused,
+     * relay/Mac/Wi-Fi down for longer than the fast budget covers).
+     *
+     * This is deliberately not a budgeted [nextBackoffMs] call: it consumes
+     * no attempt, so the counter stays at [maxRetries] (still exhausted,
+     * still refillable only by [reset] or a stable session) while the
+     * caller keeps dialling every [maxBackoffMs] until the user disconnects
+     * or the relay returns. Auth failures (401/403) must never reach this:
+     * looping on a wrong/rotated code fixes nothing.
+     */
+    @Synchronized
+    fun nextSlowBackoffMs(): Long = maxBackoffMs
 
     /**
      * Report that a connection that had opened is now gone, having lasted

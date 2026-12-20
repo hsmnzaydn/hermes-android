@@ -41,6 +41,11 @@ def cagir(m, yol, **b):
     try: return x.json()
     except ValueError: return {"http": x.status_code}
 
+def medya_hazirla(paylasim=False):
+    import runpy
+    yol = pathlib.Path.home() / ".applixus/social-pilot/bin/tablet/medya.py"
+    return runpy.run_path(str(yol))["hazirla"](cagir, paylasim)
+
 def gez(n):
     for x in n if isinstance(n, list) else [n]:
         yield x; yield from gez(x.get("children") or [])
@@ -382,6 +387,7 @@ def main():
     begeni_oran = float(a[a.index("--begeni-oran") + 1]) if "--begeni-oran" in a else 0.0
     yorum_oran = float(a[a.index("--yorum-oran") + 1]) if "--yorum-oran" in a else 0.0
     yorum_max = int(a[a.index("--yorum-max") + 1]) if "--yorum-max" in a else 2
+    medya_hazirla()
     bitis = time.time() + dakika * 60
     paketler, metinler = ekran_oku()
     if PAKET not in paketler:

@@ -24,6 +24,9 @@ import java.security.MessageDigest
  * and sends results back.
  *
  * Auto-reconnects on disconnect with exponential backoff (1s, 2s, 4s, 8s, max 30s).
+ * When the fast budget is spent on a transport failure it keeps retrying
+ * every 30s indefinitely (until Disconnect); an auth failure (401/403)
+ * stops terminally — see [scheduleReconnect].
  */
 object RelayClient {
 
@@ -198,6 +201,21 @@ object RelayClient {
     @Volatile
     private var exhaustedNotified: Boolean = false
 
+    /**
+     * True once the fast retry budget is spent on a transport failure and
+     * [scheduleReconnect] has entered the persistent slow retry (30 s,
+     * indefinitely, until Disconnect or the relay returns). Guards the
+     * one-time transition notice + Termux-revival check so neither repeats
+     * on every slow failure. Cleared by any user [connect]/[disconnect]
+     * and by a session that opens (onOpen) — a stable session refills
+     * the fast budget via [ReconnectPolicy.onSessionEnded] as before.
+     */
+    @Volatile
+    private var inSlowRetry: Boolean = false
+
+    /** HTTP 401/403 = credential failure: terminal, never slow-retried. */
+    internal fun isAuthFailure(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
+
     @Volatile
     var isConnected: Boolean = false
         private set
@@ -260,6 +278,7 @@ object RelayClient {
         // allowed to be shown again if this attempt exhausts the budget too.
         // The fire budget itself is only refilled by a session that opens.
         exhaustedNotified = false
+        inSlowRetry = false
 
         scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         connector(serverUrl, code)
@@ -360,6 +379,7 @@ object RelayClient {
         reconnectJob = null
         reconnectPending = false
         reconnectPolicy.reset()
+        inSlowRetry = false
         sessionStartedNs = 0L
         generation++
         webSocket?.close(1000, "Client disconnecting")
@@ -408,6 +428,7 @@ object RelayClient {
                 // ignored for the rest of the process lifetime.
                 prefs?.edit()?.putInt(KEY_FAILURES, 0)?.putInt(KEY_FIRES, 0)?.apply()
                 exhaustedNotified = false
+                inSlowRetry = false
                 lastFailureHttpCode = 0
                 // NOT a policy reset: the budget is only refilled once this
                 // session proves stable (see endSession), so a relay that
@@ -482,9 +503,19 @@ object RelayClient {
         if (reconnectPending) return
 
         // Each failed attempt fires onFailure/onClosed, which lands back here.
-        // Bail out once the shared attempt budget is spent — otherwise an
-        // unreachable address reconnects forever.
-        if (reconnectPolicy.isExhausted) {
+        // Once the shared fast-retry budget is spent the failure class decides:
+        //  - Auth (HTTP 401/403, wrong/rotated code): terminal, as before.
+        //    Looping forever on a credential the relay will keep rejecting
+        //    fixes nothing and burns battery; the user must fix the code.
+        //  - Transport (HTTP 0, timeout, refused, relay/Mac/Wi-Fi down):
+        //    do NOT give up. Fall through to the persistent slow retry
+        //    (30 s per attempt, see ReconnectPolicy.nextSlowBackoffMs)
+        //    until the user taps Disconnect or the relay returns — a relay
+        //    that is merely off for longer than the fast budget covers
+        //    (~31 s of backoff) must come back on its own. onClosed after
+        //    an opened session carries no HTTP code (0 here), so it takes
+        //    this same transport path.
+        if (reconnectPolicy.isExhausted && isAuthFailure(lastFailureHttpCode)) {
             shouldReconnect = false
             reconnectPending = false
             // Retire the dead socket's listener too, otherwise a late callback
@@ -503,12 +534,34 @@ object RelayClient {
 
         reconnectPending = true
 
-        val backoff = reconnectPolicy.nextBackoffMs()
+        // Fast budget not yet spent: budgeted exponential backoff. Spent on a
+        // transport failure: persistent slow retry — no attempt consumed,
+        // 30 s cadence, no terminal give-up. shouldReconnect stays true, so
+        // disconnect() (which clears it and cancels reconnectJob) remains
+        // the only stop. A stable session (≥60 s) refills the fast budget
+        // via endSession(); a short-lived one lands straight back here.
+        val slowRetry = reconnectPolicy.isExhausted
+        val backoff = if (slowRetry) reconnectPolicy.nextSlowBackoffMs() else reconnectPolicy.nextBackoffMs()
         val attempt = reconnectPolicy.attempts
+        if (slowRetry && !inSlowRetry) {
+            inSlowRetry = true
+            notifyStatus(false, "Relay unreachable — will keep retrying every ${backoff / 1000}s")
+            // One revival check on entering slow mode, as the old terminal
+            // path did: a dead Termux stack is a transport-looking cause
+            // worth one opt-in restart attempt. Not per slow failure —
+            // the watchdog's own cooldown/cap would bound it anyway, and
+            // its delayed reconnect would race this slow job.
+            maybeFireTermuxRevival()
+        }
 
         reconnectJob = activeScope.launch {
-            Log.i(TAG, "Reconnecting in ${backoff}ms... (attempt $attempt/${reconnectPolicy.limit})")
-            notifyStatus(false, "Reconnecting in ${backoff / 1000}s... (attempt $attempt/${reconnectPolicy.limit})")
+            if (slowRetry) {
+                Log.i(TAG, "Reconnecting in ${backoff}ms... (slow retry, relay unreachable)")
+                notifyStatus(false, "Reconnecting in ${backoff / 1000}s... (relay unreachable, will keep retrying)")
+            } else {
+                Log.i(TAG, "Reconnecting in ${backoff}ms... (attempt $attempt/${reconnectPolicy.limit})")
+                notifyStatus(false, "Reconnecting in ${backoff / 1000}s... (attempt $attempt/${reconnectPolicy.limit})")
+            }
             backoffDelay(backoff)
             beginReconnectAttempt(url, code)
         }
