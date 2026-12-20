@@ -45,8 +45,10 @@ import kotlinx.coroutines.delay
  *    never the URL (query strings land verbatim in reverse-proxy access logs).
  *  - MESSAGE FRAMING: commands in, request_id-stamped JSON results out.
  *  - ERROR HANDLING: malformed or unaddressable commands answer with an
- *    error envelope instead of killing the connection; an unreachable relay
- *    exhausts the retry budget instead of looping forever.
+ *    error envelope instead of killing the connection; an auth-rejected
+ *    relay stops terminally once the retry budget is spent, while a
+ *    transport-unreachable relay (HTTP 0) keeps retrying slowly (30 s)
+ *    until Disconnect or the relay returns.
  *  - STATE TRANSITIONS: connecting → connected → closed/reconnecting →
  *    terminal failure, and user disconnect cancelling a pending reconnect.
  *
@@ -411,8 +413,10 @@ class RelayClientRelayTest {
 
     @Test
     fun `an unreachable relay stops after the retry cap instead of looping forever`() {
-        // The relay refuses the handshake (a 401 is what a wrong or rotated
-        // code produces). More rejections than the budget could ever consume.
+        // Auth failure is terminal: the relay refuses the handshake (a 401
+        // is what a wrong or rotated code produces), so after the budget
+        // the client must stop instead of slow-looping on a bad credential.
+        // More rejections than the budget could ever consume.
         repeat(8) { server.enqueue(MockResponse().setResponseCode(401)) }
 
         connectToRelay()
@@ -432,6 +436,54 @@ class RelayClientRelayTest {
         Thread.sleep(700)
         idleMainLooper()
         assertEquals(6, server.requestCount)
+    }
+
+    /**
+     * Transport failure (nothing listening: HTTP 0, connection refused)
+     * must NOT stop at the fast budget: after 1s/2s/4s/8s/16s the client
+     * keeps retrying every 30s until the user taps Disconnect — a relay,
+     * Wi-Fi or Mac that is down for >30s must not leave the tablet dead
+     * until a manual Connect. Disconnect cancels the slow retry too.
+     */
+    @Test
+    fun `a transport-unreachable relay keeps slow-retrying after the fast budget until disconnect`() {
+        // A port with nothing listening: every dial is refused (HTTP 0).
+        val deadPort = server.port
+        server.shutdown()
+        RelayClient.connect("http://localhost:$deadPort", savedCode)
+
+        // 5 fast backoffs, then slow 30s retries keep coming.
+        awaitCondition("slow retries must continue past the fast budget", timeoutMs = 20_000) {
+            backoffs.size >= 9
+        }
+        idleMainLooper()
+        // Snapshot first: the retry loop keeps appending, and a subList
+        // view over the live list throws ConcurrentModificationException.
+        val seenBackoffs = backoffs.toList()
+        assertEquals(
+            "fast backoff doubles, then slow retry pins at 30s",
+            listOf(1000L, 2000L, 4000L, 8000L, 16000L),
+            seenBackoffs.subList(0, 5),
+        )
+        assertTrue(
+            "every post-budget wait must be the 30s slow interval: ${seenBackoffs.drop(5)}",
+            seenBackoffs.drop(5).all { it == 30_000L },
+        )
+        assertTrue(
+            "no terminal give-up status on a transport failure: ${statuses.map { it.second }}",
+            statuses.none { it.second.contains("Failed to connect after 5 attempts") },
+        )
+        awaitStatus("will keep retrying")
+        assertFalse(RelayClient.isConnected)
+
+        // Disconnect is the only stop: it cancels the pending slow retry.
+        RelayClient.disconnect()
+        Thread.sleep(300)
+        idleMainLooper()
+        val settled = backoffs.size
+        Thread.sleep(700)
+        idleMainLooper()
+        assertEquals("no further reconnects after Disconnect", settled, backoffs.size)
     }
 
     @Test

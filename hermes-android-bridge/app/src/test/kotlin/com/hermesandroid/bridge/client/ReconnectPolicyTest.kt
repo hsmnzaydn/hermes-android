@@ -111,6 +111,26 @@ class ReconnectPolicyTest {
         assertEquals(0, policy.attempts)
     }
 
+    /**
+     * Persistent slow retry after fast-budget exhaustion on a transport
+     * failure: always the max backoff, indefinitely, and it consumes no
+     * budgeted attempt — so the policy stays exhausted (only reset or a
+     * stable session refills it) while RelayClient keeps dialling.
+     */
+    @Test
+    fun `slow retry after exhaustion stays at the max backoff and spends no attempt`() {
+        val policy = ReconnectPolicy(maxRetries = 3, maxBackoffMs = 30_000L)
+
+        repeat(3) { policy.nextBackoffMs() }
+        assertTrue(policy.isExhausted)
+
+        repeat(10) {
+            assertEquals(30_000L, policy.nextSlowBackoffMs())
+        }
+        assertEquals("slow retries must not consume the fast budget", 3, policy.attempts)
+        assertTrue(policy.isExhausted)
+    }
+
     @Test
     fun `backoff never overflows into a negative delay`() {
         val policy = ReconnectPolicy(maxRetries = 1_000, maxBackoffMs = 30_000L)
