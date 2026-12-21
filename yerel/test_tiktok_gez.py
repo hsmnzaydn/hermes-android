@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Çevrimdışı testler: tiktok_gez.py begen / yorum_yap / yorum_metni."""
+import tempfile
 import unittest
 from unittest import mock
 
@@ -253,7 +254,7 @@ class AkisTest(unittest.TestCase):
 
         yorumlar = []
 
-        def yorum_yap(metin):
+        def yorum_yap(metin, dogrula=None):
             yorumlar.append(metin)
             return True
 
@@ -264,11 +265,16 @@ class AkisTest(unittest.TestCase):
             begeni_cagrilari.append(ds)
             return True
 
+        def dugumler():
+            h = hesaplar[min(konum["i"], len(hesaplar) - 1)]
+            return self.DS + [dugum(text=h + " profile", node_id="hesap"),
+                              dugum(text=aciklama + " #" + str(konum["i"]), node_id="aciklama")]
+
         argv = ["tiktok_gez.py", "--dakika", "3", "--yorum-max", str(yorum_max)]
         if oranlari_ver:
             argv += ["--begeni-oran", begeni_oran, "--yorum-oran", yorum_oran]
         with mock.patch.object(tg, "ekran", ekran), \
-                mock.patch.object(tg, "dugumler", lambda: self.DS), \
+                mock.patch.object(tg, "dugumler", dugumler), \
                 mock.patch.object(tg, "cagir", cagir), \
                 mock.patch.object(tg, "yorum_yap", yorum_yap), \
                 mock.patch.object(tg, "begen", begen), \
@@ -615,6 +621,149 @@ class SahteAramaTableti:
                 mock.patch.object(tg, "cagir", self.cagir), \
                 mock.patch.object(tg.time, "sleep", lambda s: None):
             return fn()
+
+
+def _v(metin, l, t, r, b, **k):
+    x = dugum(text=metin, node_id=metin or "n", **k)
+    x["bounds"] = {"left": l, "top": t, "right": r, "bottom": b}
+    return x
+
+
+def _video(hesap, aciklama, y=0, begeni="Like video 5 likes"):
+    return [_v(hesap + " profile", 2400, y + 500, 2500, y + 600, clickable=True),
+            _v(begeni, 2400, y + 700, 2500, y + 800, clickable=True),
+            _v("Read or add comments. 2 comments", 2400, y + 850, 2500, y + 950, clickable=True),
+            _v(aciklama, 30, y + 1400, 700, y + 1500)]
+
+
+class IncelemeBulgulariTest(unittest.TestCase):
+    def test_kartta_like_comment_gecmesi_akis_sayilmaz(self):
+        for metinler in (["Top", "Videos", "Like video 5", "Read or add comments", "u profile"],
+                         ["bash", "Clear search field", "Like video 5", "Add comment...", "u profile"],
+                         ["How to like video and comment on a profile in linux terminal", "u profile"]):
+            self.assertNotEqual(tg.durum_arama(metinler), "arama_akis", metinler)
+        self.assertNotEqual(tg.durum(["tips for you video", "u profile"]), "feed")
+
+    def test_izgara_yuklenene_kadar_bekler(self):
+        ust = [_v("", 17, 883, 636, 1600, clickable=True)]
+        izgara = [_v("", 17, 280, 636, 1449, clickable=True), _v("", 653, 280, 1272, 1449, clickable=True)]
+        okumalar = [ust, ust, izgara]
+        with mock.patch.object(tg, "dugumler", lambda: okumalar.pop(0)), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            self.assertTrue(tg._izgara_bekle())
+        self.assertEqual(okumalar, [])
+
+    def test_bos_kartin_alt_agacindaki_live_secilmez(self):
+        kart = _v("", 17, 500, 636, 1300, clickable=True, cocuklar=[_v("LIVE", 40, 520, 140, 560)])
+        kart2 = _v("", 700, 500, 1300, 1300, clickable=True)
+        duz = [kart, kart2, _v("LIVE now", 720, 520, 900, 560)]
+        self.assertEqual(tg._video_kartlari([kart]), [])
+        self.assertEqual(tg._video_kartlari(duz), [])
+
+    def test_etiketsiz_gonder_dugmesine_basilmaz(self):
+        acilis = [dugum(text="Comment", clickable=True, node_id="cmt")]
+        panel = [dugum(text="", editable=True, node_id="alan")]
+        yazili = [_v("", 2400, 800, 2500, 900, clickable=True)]
+        f = FakeCagir([acilis, panel, yazili])
+        with mock.patch.object(tg, "dugumler", f.dugumler), mock.patch.object(tg, "cagir", f), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            self.assertFalse(tg.yorum_yap("x"))
+        self.assertEqual(f.taps, ["cmt", "alan"])
+        self.assertNotIn(None, f.taps)
+
+    def test_komsu_video_kimlige_karismaz(self):
+        ds = _video("eski", "A very long linux description of the previous one", y=-1600) \
+            + _video("yeni", "Short cat video description here")
+        ds.append(_v("Video", 0, 0, 2560, 0))
+        self.assertEqual(tg.ekran_videosu(ds)[0], "yeni")
+        self.assertEqual(tg.ekran_videosu(ds)[2], "Short cat video description here")
+
+    def test_eylemden_once_video_degisirse_begeni_ve_yorum_yok(self):
+        ilk = _video("a", "Linux terminal tips number one for you")
+        sonra = _video("b", "Linux terminal tips number two for you")
+        okumalar = [ilk, sonra, sonra]
+        f = FakeCagir([])
+        with mock.patch.object(tg, "dugumler", lambda: okumalar.pop(0)), \
+                mock.patch.object(tg, "cagir", f), \
+                mock.patch.object(tg.time, "sleep", lambda s: None), mock.patch("builtins.print"):
+            k, _ = tg.video_isle([], "foryou", {"begeni_oran": 1, "yorum_oran": 1, "yorum_max": 2},
+                                 {"kayitlar": [], "adaylar": [], "sayi": 0, "yorum_sayi": 0,
+                                  "yorum_hesaplar": set()})
+        self.assertEqual((k["begendi"], k["yorum"], f.taps), (False, "", []))
+
+    def test_yorumdan_hemen_once_video_degisirse_yorum_yok(self):
+        ilk = _video("a", "Linux terminal tips number one for you")
+        sonra = _video("b", "Linux terminal tips number two for you")
+        okumalar = [ilk, sonra]
+        f = FakeCagir([])
+        with mock.patch.object(tg, "dugumler", lambda: okumalar.pop(0)), \
+                mock.patch.object(tg, "cagir", f), \
+                mock.patch.object(tg.random, "random", lambda: 0.0), \
+                mock.patch.object(tg.time, "sleep", lambda s: None), mock.patch("builtins.print"):
+            k, _ = tg.video_isle([], "foryou", {"begeni_oran": 0, "yorum_oran": 1, "yorum_max": 2},
+                                 {"kayitlar": [], "adaylar": [], "sayi": 0, "yorum_sayi": 0,
+                                  "yorum_hesaplar": set()})
+        self.assertEqual((k["begendi"], k["yorum"], f.taps), (False, "", []))
+
+    def test_baska_uygulamada_swipe_ve_acma_yok(self):
+        cagrilar = []
+        with mock.patch.object(tg, "ekran", lambda: ({"com.android.chrome"}, ["Bank"])), \
+                mock.patch.object(tg, "cagir", lambda m, y, **b: cagrilar.append((y, b)) or {}), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            tg._tiktok_uyandir()
+        self.assertEqual(cagrilar, [("/press_key", {"key": "wake"})])
+
+    def test_tanimsiz_ekranda_geri_ve_kaydirma_yok(self):
+        for fn in (tg.akis_kurtar, tg.for_youya_don, tg.kameradan_cik):
+            cagrilar = []
+            with mock.patch.object(tg, "ekran", lambda: ({tg.PAKET}, ["Balance", "Recharge"])), \
+                    mock.patch.object(tg, "dugumler", lambda: []), \
+                    mock.patch.object(tg, "cagir", lambda m, y, **b: cagrilar.append(y) or {}), \
+                    mock.patch.object(tg.time, "sleep", lambda s: None):
+                self.assertEqual(fn()[0], "diger")
+            self.assertEqual(cagrilar, [], fn.__name__)
+
+    def test_kurtarma_basarisizsa_yeniden_kaydirmaz(self):
+        cagrilar = []
+        with mock.patch.object(tg, "ekran", lambda: ({tg.PAKET}, ["Balance"])), \
+                mock.patch.object(tg, "cagir", lambda m, y, **b: cagrilar.append(y) or {}), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            tg.kaydir_ve_dogrula(("x",), "short", kurtar=lambda: ("diger", {tg.PAKET}, ["Balance"]))
+        self.assertEqual(cagrilar, ["/swipe"])
+
+    def test_turkce_giris_ve_dogrulama_uyarisi(self):
+        for m in ("GİRİŞ YAP", "Hesabını doğrula", "Doğrulama kodu", "Çok fazla deneme yaptın"):
+            self.assertEqual(tg.durum([m, "For You"]), "uyari", m)
+            self.assertEqual(tg.durum_arama([m, "Like video 5", "Comment 2"]), "uyari", m)
+
+    def test_turkce_arama_giris_ekrani(self):
+        self.assertEqual(tg.durum_arama(["ARA", "İPTAL", "SON ARAMALAR"]), "arama_giris")
+        metinler = ["Like video 5", "Read or add comments. 2 comments", "u profile", "Ara"]
+        self.assertNotEqual(tg.durum_arama(metinler), "arama_akis")
+
+    def test_sigterm_ve_hatada_gunluk_yazilir_ve_tablet_uyutulur(self):
+        def terim_gez(*a, **k):
+            a[5]["kayitlar"].append({"video": 1})
+            tg.signal.raise_signal(tg.signal.SIGTERM)
+
+        def patlayan_gez(*a, **k):
+            raise RuntimeError("x")
+
+        for gez, hata in ((terim_gez, SystemExit), (patlayan_gez, RuntimeError)):
+            cagrilar = []
+            with tempfile.TemporaryDirectory() as klasor:
+                gunluk = klasor + "/g.jsonl"
+                with mock.patch.object(tg, "ekran", lambda: ({tg.PAKET}, ["For You", "Like video 1"])), \
+                        mock.patch.object(tg, "medya_hazirla"), \
+                        mock.patch.object(tg, "cagir", lambda m, y, **b: cagrilar.append((y, b)) or {}), \
+                        mock.patch.object(tg, "_gez", gez), \
+                        mock.patch.object(tg.sys, "argv", ["x", "--gunluk", gunluk]):
+                    with self.assertRaises(hata):
+                        tg.main()
+                if gez is terim_gez:
+                    with open(gunluk) as f:
+                        self.assertIn('"video": 1', f.read())
+            self.assertEqual(cagrilar[-1], ("/press_key", {"key": "lock_screen"}))
 
 
 class AramaSaglamlikTest(unittest.TestCase):

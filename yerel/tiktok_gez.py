@@ -16,7 +16,7 @@ Kaydırma mesafesi (short/medium/long) ve bekleme süresi her videoda değişir.
 Uyarı/doğrulama/giriş ekranı görülürse durur. Görülen kullanıcı adı ve
 açıklamalar günlüğe yazılır (rakip araştırması için).
 """
-import json, pathlib, random, re, sys, time, requests
+import json, pathlib, random, re, signal, sys, time, requests
 
 H = pathlib.Path(__file__).resolve().parent
 def _yerel_deger(ad, varsayilan=""):
@@ -36,6 +36,13 @@ ILGI = ("linux", "ubuntu", "kali", "terminal", "bash", "shell", "server", "homel
         "hacking", "open source", "debian", "fedora", "arch", "raspberry", "windows", "computer",
         "tech", "laptop", "distro", "kernel", "git", "cloud", "devops")
 TR = str.maketrans("ıİşŞğĞüÜöÖçÇ", "iIsSgGuUoOcC")
+# Türkçe arayüz (harfler TR ile sadeleştirilmiş). Açıklamadaki tek kelime durdurmasın diye öbek.
+UYARI_TR = ("giris yap", "oturum ac", "hesabini dogrula", "hesabinizi dogrula", "kimligini dogrula",
+            "kimliginizi dogrula", "dogrulama kodu", "oldugunu dogrula", "oldugunuzu dogrula",
+            "guvenlik dogrulamasi", "dogrulamak icin", "yapbozu", "askiya alin", "cok fazla deneme",
+            "cok fazla istek", "cok sik", "daha sonra tekrar dene", "topluluk kurallari",
+            "topluluk ilkeleri", "kisitlandi", "olagan disi", "olagandisi", "supheli",
+            "bir seyler ters gitti", "bir sorun olustu", "yuklenemedi", "yasaklandi")
 KONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|[\x00-\x1f\x7f]")
 
 def temiz(s):
@@ -45,6 +52,11 @@ def cagir(m, yol, **b):
     x = S.request(m, ADRES + yol, json=b or None, timeout=40)
     try: return x.json()
     except ValueError: return {"http": x.status_code}
+
+def uyari_var(metinler):
+    alt = " | ".join(metinler)
+    return (any(u in alt.lower() for u in UYARI)
+            or any(u in alt.translate(TR).lower() for u in UYARI_TR))
 
 def _uygulama_dugumu(x):
     return x.get("packageName") not in (None, "gesture", "com.android.systemui")
@@ -85,6 +97,11 @@ def kameradan_cik():
     """Kamera/create ekranını kapat ve sonucu doğrula. Dönüş: (durum, paketler, metinler)."""
     paketler, metinler = ekran_oku()
     for i in range(3):
+        # Yalnız doğrulanmış kamera ekranında dokun/geri bas.
+        if PAKET not in paketler:
+            return "paket", paketler, metinler
+        if not kamera_ekrani(metinler):
+            return durum_arama(metinler), paketler, metinler
         ds = [x for x in dugumler() if _uygulama_dugumu(x) and gorunur(x)
               and etiket(x).strip().lower() in ("close", "kapat") and x.get("clickable")]
         tekil = _tekil_sec(ds)
@@ -138,11 +155,13 @@ def profil_sayfasi(metinler):
 def durum(metinler):
     """feed: akışta; uyari: durulacak ekran; yorum/profil: akış dışı zararsız; diger: akış değil."""
     alt = " | ".join(metinler).lower()
-    if any(u in alt for u in UYARI):
+    if uyari_var(metinler):
         return "uyari"
     if yorum_paneli(metinler):
         return "yorum"
-    if "for you" in alt and ("video" in alt or "like video" in alt or "add or remove" in alt):
+    # Sekme etiketi tam eşleşmeli: açıklamadaki "for you" akış sayılmaz.
+    sekme = any(m.strip().lower() in ("for you", "sana özel") for m in metinler)
+    if sekme and ("video" in alt or "like video" in alt or "add or remove" in alt):
         return "feed"
     if kamera_ekrani(metinler):
         return "kamera"
@@ -151,10 +170,14 @@ def durum(metinler):
     return "diger"
 
 def video_icerigi(metinler):
-    """Video izleme kontrolleri (like/yorum/profil) ekranda mı?"""
-    alt = " | ".join(metinler).lower()
-    return ((("like video" in alt) or ("unlike" in alt) or ("add or remove" in alt))
-            and (("comment" in alt) or ("profile" in alt)))
+    """Açık video görünümü: beğeni düğmesi, yorum denetimi ve hesap etiketi birlikte.
+    Açıklama içindeki kelimeler sayılmaz; arama sonucu izi varsa video görünümü değildir."""
+    kucuk = [m.strip().lower() for m in metinler]
+    if "clear search field" in kucuk or arama_sonuc_mu(metinler) or arama_giris_mi(metinler):
+        return False
+    return (any(re.match(r"(like|unlike) video\b", m) for m in kucuk)
+            and any(m.startswith(("read or add comments", "add comment", "comment ")) for m in kucuk)
+            and any(m.endswith(" profile") for m in kucuk))
 
 def arama_sonuc_mu(metinler):
     """Arama sonuçları ekranı: en az iki sekme etiketi (Top/Videos/Users...)."""
@@ -164,10 +187,10 @@ def arama_sonuc_mu(metinler):
     return sum(1 for s in sekmeler if s in kucuk) >= 2
 
 def arama_giris_mi(metinler):
-    kat = " | ".join(m.lower() for m in metinler)
-    return any(k in kat for k in ("recent search", "recent searches", "search tiktok",
-                                  "search for", "clear all", "search", "cancel")) or \
-           any(m.strip().lower() in ("ara", "iptal", "son aramalar") for m in metinler)
+    kucuk = [m.strip().translate(TR).lower() for m in metinler]
+    return any(m in ("search", "cancel", "clear all", "ara", "iptal", "son aramalar")
+               or m.startswith(("recent search", "search tiktok", "search for"))
+               for m in kucuk)
 
 def yorum_cubugu_mu(metinler):
     """Aramadan açılan videonun altındaki 'Add comment...' çubuğu (açık panel değil):
@@ -180,8 +203,7 @@ def yorum_cubugu_mu(metinler):
 def durum_arama(metinler):
     """Arama akışı sınıflandırması: uyari, kamera, feed, arama_akis, arama_sonuc,
     arama_giris, yorum, profil, diger."""
-    alt = " | ".join(metinler).lower()
-    if any(u in alt for u in UYARI):
+    if uyari_var(metinler):
         return "uyari"
     if kamera_ekrani(metinler):
         return "kamera"
@@ -190,7 +212,7 @@ def durum_arama(metinler):
         return "feed"
     if d == "yorum":
         return "arama_akis" if yorum_cubugu_mu(metinler) else "yorum"
-    if video_icerigi(metinler) and not arama_sonuc_mu(metinler):
+    if video_icerigi(metinler):
         return "arama_akis"
     if d == "profil":
         return "profil"
@@ -250,24 +272,31 @@ def kapat_dogrudan(metinler):
         return False
     return dokun_xy(kapat[0]) or dokun_dugum(kapat[0])
 
+def _baska_uygulama(paketler):
+    return bool(set(paketler) - {"gesture", "com.android.systemui", PAKET})
+
 def _tiktok_uyandir():
-    """Ekran uyumuş olabilir: tablet.py uyandir gibi önce uyandır, sonra gerekirse
-    yukarı kaydır; TikTok önde değilse yeniden aç."""
+    """Ekran uyumuş olabilir: uyandır; kilit ekranıysa yukarı kaydır ve TikTok'u aç.
+    Başka bir uygulama öndeyse hiçbir şeye dokunmadan döner."""
     cagir("POST", "/press_key", key="wake"); time.sleep(1.0)
     paketler, metinler = ekran_oku(2)
     if PAKET in paketler:
         return paketler, metinler
-    if durum(metinler) == "uyari":
+    if durum(metinler) == "uyari" or _baska_uygulama(paketler):
         return paketler, metinler
     # Ekran ağacı boşsa uyku/kilit ekranı olabilir: tableti uyandır.
     cagir("POST", "/swipe", direction="up", distance="long"); time.sleep(1.2)
     paketler, metinler = ekran_oku(2)
     if PAKET in paketler:
         return paketler, metinler
-    if durum(metinler) == "uyari":
+    if durum(metinler) == "uyari" or _baska_uygulama(paketler):
         return paketler, metinler
     cagir("POST", "/open_app", package=PAKET); time.sleep(3.5)
     return ekran_oku()
+
+def geri_guvenli(metinler):
+    """Geri tuşu yalnız tanınan ekranda: profil, yorum, arama ekranları, video."""
+    return durum_arama(metinler) in ("profil", "yorum", "arama_sonuc", "arama_giris", "arama_akis")
 
 def akis_kurtar():
     """Akış dışı ama zararsız ekranda (yorum paneli, profil, alt sayfa) önce geri
@@ -295,8 +324,10 @@ def akis_kurtar():
             time.sleep(0.9)
         elif sekmeye_dokun():
             time.sleep(0.9)
-        else:
+        elif geri_guvenli(metinler):
             cagir("POST", "/press_key", key="back"); time.sleep(0.8)
+        else:
+            return d, paketler, metinler
         paketler, metinler = ekran_oku()
         if PAKET not in paketler:
             if durum(metinler) == "uyari":
@@ -345,9 +376,9 @@ def kaydir_ve_dogrula(onceki_imza, ilk_mesafe=None, hedef="feed", kontrol=None, 
             return d, False, paketler, metinler, kullanilan
         # Feed değil ama zararsız olabilir: akışa dönmeyi dene.
         d, paketler, metinler = kurtar()
-        if d in ("uyari", "paket"):
+        if d != hedef:
             return d, False, paketler, metinler, kullanilan
-        if d == hedef and video_imzasi(metinler) != onceki_imza:
+        if video_imzasi(metinler) != onceki_imza:
             return d, True, paketler, metinler, kullanilan
     return "ilerlemedi", False, paketler, metinler, kullanilan
 
@@ -452,24 +483,32 @@ def gonder_dugmesi(ds):
             if x.get("packageName") not in (None, "gesture", "com.android.systemui")
             and etiket(x).lower() in GONDER]
 
-def yorum_yap(metin):
-    # Yorum dugmesi tek degilse dokunma
-    es = [x for x in bul(dugumler(), ("comment",), ("community",)) if gorunur(x)]
+def _geri(ds):
+    """Geri tuşu yalnız son okunan ekran TikTok'a aitse."""
+    if any(x.get("packageName") == PAKET for x in ds):
+        cagir("POST", "/press_key", key="back")
+
+def yorum_yap(metin, dogrula=None):
+    # Yorum dugmesi tek degilse dokunma; dogrula ayni ekran okumasinda video kimligini denetler
+    ds = dugumler()
+    if dogrula is not None and not dogrula(ds):
+        return False
+    es = [x for x in bul(ds, ("comment",), ("community",)) if gorunur(x)]
     if len(es) != 1:
         return False
     if not dokun_dugum(es[0]):
         return False
     time.sleep(random.uniform(1.5, 2.5))
     ds = dugumler()
-    if any(u in " | ".join(etiket(x) for x in ds).lower() for u in UYARI):
-        cagir("POST", "/press_key", key="back"); return False
+    if uyari_var([etiket(x) for x in ds]):
+        _geri(ds); return False
     # Giris kutusu tiklanabilir degil: koordinatla dokunulur (canli dogrulandi)
     giris = [x for x in ds if x.get("editable") and gorunur(x)] or \
             [x for x in bul(ds, ("add comment", "add a comment", "say something")) if gorunur(x)]
     if len(giris) != 1:
-        cagir("POST", "/press_key", key="back"); return False
+        _geri(ds); return False
     if not dokun_xy(giris[0]):
-        cagir("POST", "/press_key", key="back"); return False
+        _geri(ds); return False
     time.sleep(random.uniform(1.0, 1.6))
     # Odak gec oturabilir: yazma basarisizsa bir kez daha dene
     r = cagir("POST", "/type", text=metin)
@@ -479,32 +518,21 @@ def yorum_yap(metin):
         r = cagir("POST", "/type", text=metin)
         d = r.get("data") or r
         if not (isinstance(d, dict) and d.get("success")):
-            cagir("POST", "/press_key", key="back"); time.sleep(0.8)
-            cagir("POST", "/press_key", key="back"); return False
+            _geri(ds); time.sleep(0.8)
+            _geri(ds); return False
     time.sleep(random.uniform(0.8, 1.5))
-    # Gonder: once tam etiket, yoksa yazma cubugunun sag ucundaki dugum (canli: kirmizi ok)
-    gonder = [x for x in bul(dugumler(), ("post comment", "post", "send", "send comment", "send reply"))
-              if etiket(x).lower() in ("post comment", "post", "send", "send comment", "send reply")
-              and gorunur(x)]
-    if len(gonder) != 1:
-        adaylar = []
-        for x in dugumler():
-            if not x.get("clickable") or not gorunur(x):
-                continue
-            if etiket(x).lower() in ("mention someone", "stickers", "close"):
-                continue
-            cx, cy = merkez(x)
-            if cx > 2200 and 700 <= cy <= 1000:
-                adaylar.append(x)
-        gonder = adaylar
-    if len(gonder) != 1:
-        cagir("POST", "/press_key", key="back"); time.sleep(0.8)
-        cagir("POST", "/press_key", key="back"); return False
+    # Gonder yalniz tam etiketle: koordinat yedegi paylas/mesaj/takip dugmesine basabilirdi.
+    ds = dugumler()
+    gonder = [x for x in gonder_dugmesi(ds) if gorunur(x)]
+    gonder = [x for x in gonder if x.get("clickable")] or gonder
+    if len({merkez(x) or x.get("nodeId") for x in gonder}) != 1:
+        _geri(ds); time.sleep(0.8)
+        _geri(ds); return False
     # Gonderim bir kez: TikTok listeyi gec gunceller, dogrulanamadi diye tekrar basilmaz
     if not dokun_xy(gonder[0]):
         return False
     time.sleep(random.uniform(1.5, 2.5))
-    cagir("POST", "/press_key", key="back"); time.sleep(0.8)
+    _geri(ds); time.sleep(0.8)
     return True
 
 def _yaz_metin(metin):
@@ -611,6 +639,16 @@ def video_sekmesine_git():
         return d, paketler, metinler
     return "videos_sonuc", paketler, metinler
 
+def _live_mi(kart, ds):
+    """Kartın alt ağacında ya da alanının içinde LIVE rozeti var mı?"""
+    l, t, r, b = sinir(kart)
+    icindekiler = list(gez(kart))
+    for y in ds:
+        m = merkez(y)
+        if m and l <= m[0] <= r and t <= m[1] <= b:
+            icindekiler.append(y)
+    return any(re.search(r"\b(live|canlı)\b", etiket(y).lower()) for y in icindekiler)
+
 def _video_kartlari(ds):
     aday = []
     for x in ds:
@@ -628,13 +666,23 @@ def _video_kartlari(ds):
         et = etiket(x).strip().lower()
         if et in ("top", "videos", "videolar", "users", "kullanıcılar", "sounds", "sesler",
                   "hashtags", "etiketler", "places", "konumlar", "home", "friends", "create",
-                  "inbox", "profile", "search", "for you", "following") or re.search(r"\blive\b", et):
+                  "inbox", "profile", "search", "for you", "following") or _live_mi(x, ds):
             continue
         aday.append(x)
     return _tekil_sec(aday)
 
+def _izgara_bekle(deneme=5):
+    """Videos ızgarası (sekmelerin hemen altında yan yana kartlar) geç yükleniyor:
+    görünene kadar sınırlı süre bekler; görünmezse eldeki kartlarla sürer."""
+    for _ in range(deneme):
+        if sum(1 for x in _video_kartlari(dugumler()) if sinir(x)[1] < 400) >= 2:
+            return True
+        time.sleep(2.0)
+    return False
+
 def ilk_videoyu_ac():
     paketler, metinler = ekran_oku()
+    _izgara_bekle()
     for deneme in range(3):
         ds = dugumler()
         kartlar = [x for x in _video_kartlari(ds) if sinir(x)]
@@ -748,6 +796,8 @@ def for_youya_don(deneme=6):
             if d in ("uyari", "paket", "kamera"):
                 return d, paketler, metinler
             continue
+        if not geri_guvenli(metinler):
+            return d, paketler, metinler
         cagir("POST", "/press_key", key="back")
         time.sleep(random.uniform(0.8, 1.3))
         paketler, metinler = ekran_oku()
@@ -766,33 +816,69 @@ def arama_terim_sec(terimler):
         return []
     return random.sample(terimler, random.randint(1, min(2, len(terimler))))
 
-def video_isle(metinler, kaynak, ayarlar, durum_d):
-    kullanici = next((m for m in metinler if m.startswith("@")), "")
+KONTROL_METNI = ("add or remove", "read or add", "add comment", "sound:", "original sound",
+                 "like video", "unlike", "share video", "contains:", "follow ")
+
+def _meta(metinler):
+    """(hesap, begeni etiketi, aciklama)"""
     hesap = next((m[:-len(" profile")].strip() for m in metinler if m.endswith(" profile")), "")
+    hesap = hesap or next((m for m in metinler if m.startswith("@")), "")
     begeni = next((m for m in metinler if m.startswith("Like video ")), "")
-    aciklama = max((m for m in metinler if len(m) > 25), key=len, default="")
+    aciklama = max((m for m in metinler if len(m) > 25 and not m.lower().startswith(KONTROL_METNI)),
+                   key=len, default="")
+    return hesap, begeni, aciklama
+
+def ekran_videosu(ds):
+    """Yalnız ekrandaki videonun (hesap, begeni, aciklama) kimliği; komşu (ön yüklenmiş,
+    ekran dışı ya da sıfır yükseklikli) düğümler sayılmaz. Belirsizse None."""
+    gorunen = []
+    for x in ds:
+        s = sinir(x)
+        if x.get("packageName") != PAKET or not gorunur(x) or (s and (s[2] <= s[0] or s[3] <= s[1])):
+            continue
+        gorunen.append(x)
+    metinler = [m for m in (etiket(x) for x in gorunen) if m]
+    begeniler = {merkez(x) or x.get("nodeId") for x in gorunen
+                 if re.match(r"(like|unlike) video\b", etiket(x).lower())}
+    hesaplar = {m for m in metinler if m.endswith(" profile")}
+    if len(begeniler) != 1 or len(hesaplar) != 1 or uyari_var(metinler):
+        return None
+    if any(m.lower() in ("comments", "reply") for m in metinler):
+        return None
+    return _meta(metinler)
+
+def video_isle(metinler, kaynak, ayarlar, durum_d):
+    kimlik = ekran_videosu(dugumler())
+    hesap, begeni, aciklama = kimlik or _meta(metinler)
     alt = aciklama.translate(TR).lower()
     aday = kelime_var(alt, ILGI)
     sure = bekleme(); durum_d["sayi"] += 1; sayi = durum_d["sayi"]
     begendi, yorum = False, ""
-    if aday:
-        ds = dugumler()
+    # Kimlik belirsizse hiçbir eylem yok; her eylemden hemen önce yeniden doğrulanır.
+    if aday and kimlik:
         if random.random() < ayarlar["begeni_oran"]:
-            begendi = begen(ds); time.sleep(random.uniform(0.6, 1.4))
-        kim = hesap or kullanici
+            ds = dugumler()
+            if ekran_videosu(ds) == kimlik:
+                begendi = begen([x for x in ds if x.get("packageName") == PAKET])
+                time.sleep(random.uniform(0.6, 1.4))
         if (random.random() < ayarlar["yorum_oran"] and durum_d["yorum_sayi"] < ayarlar["yorum_max"]
-                and kim and kim not in durum_d["yorum_hesaplar"]):
+                and hesap and hesap not in durum_d["yorum_hesaplar"]):
+            def ayni_video(ds):
+                simdi = ekran_videosu(ds)
+                # Beğeniden sonra sayaç değişir: hesap ve açıklama karşılaştırılır.
+                return bool(simdi) and (simdi[0], simdi[2]) == (kimlik[0], kimlik[2])
             yorum_aday = yorum_metni(aciklama)
-            if yorum_yap(yorum_aday):
+            if yorum_yap(yorum_aday, ayni_video):
                 yorum = yorum_aday
                 durum_d["yorum_sayi"] += 1
-                durum_d["yorum_hesaplar"].add(kim)
+                durum_d["yorum_hesaplar"].add(hesap)
             time.sleep(random.uniform(0.6, 1.4))
-    kayit = {"video": sayi, "hesap": hesap or kullanici, "aciklama": aciklama[:200],
+    kayit = {"video": sayi, "hesap": hesap, "aciklama": aciklama[:200],
              "begeni": begeni.replace("Like video ", "").replace(" likes", "").replace(" like", ""),
              "aday": aday, "begendi": begendi, "yorum": yorum,
              "bekleme_sn": round(sure, 1), "tarih": time.strftime("%Y-%m-%d"),
-             "saat": time.strftime("%H:%M:%S"), "kaynak": kaynak}
+             "saat": time.strftime("%H:%M:%S"), "kaynak": kaynak,
+             "kimlik": bool(kimlik)}
     durum_d["kayitlar"].append(kayit)
     if aday:
         durum_d["adaylar"].append(kayit)
@@ -889,6 +975,41 @@ def arama_fazi(bitis_arama, bitis, terimler, ayarlar, durum_d):
             return False, f"For You'ya dönülemedi ({d}): " + " | ".join(metinler)[:200]
     return True, ""
 
+def kayit_yaz(gunluk, durum_d):
+    if not gunluk:
+        return
+    kayitlar, adaylar = durum_d["kayitlar"], durum_d["adaylar"]
+    pathlib.Path(gunluk).parent.mkdir(parents=True, exist_ok=True)
+    with open(gunluk, "a", encoding="utf-8") as f:
+        for k in kayitlar: f.write(json.dumps(k, ensure_ascii=False) + "\n")
+    if adaylar:
+        kok = pathlib.Path(gunluk).parent
+        with open(kok / "tiktok-adaylar.jsonl", "a", encoding="utf-8") as f:
+            for k in adaylar: f.write(json.dumps(k, ensure_ascii=False) + "\n")
+        gun = time.strftime("%Y-%m-%d")
+        hepsi, gorulen = [], set()
+        for satir in (kok / "tiktok-adaylar.jsonl").read_text(encoding="utf-8").splitlines():
+            try: k = json.loads(satir)
+            except ValueError: continue
+            if k.get("tarih") != gun: continue
+            anahtar = (k.get("hesap"), k.get("aciklama"))
+            if anahtar in gorulen: continue
+            gorulen.add(anahtar); hepsi.append(k)
+        aday_dosya = kok / f"tiktok-adaylar-{gun}.md"
+        satirlar = ["# TikTok beğeni/yorum adayları — " + gun, ""]
+        for i, k in enumerate(hepsi, 1):
+            satirlar.append(f"{i}. [ ] **{k.get('hesap') or '?'}** ({k.get('begeni','')} beğeni) — {k.get('aciklama')}")
+        aday_dosya.write_text("\n".join(satirlar) + "\n", encoding="utf-8")
+
+def uyut():
+    try:
+        cagir("POST", "/press_key", key="lock_screen")
+    except Exception as e:
+        print("Tablet uyutulamadı: " + type(e).__name__)
+
+def _sonlandir(sinyal, _cerceve):
+    raise SystemExit(128 + sinyal)
+
 def main():
     a = sys.argv[1:]
     dakika = float(a[a.index("--dakika") + 1]) if "--dakika" in a else 10.0
@@ -903,62 +1024,50 @@ def main():
     else:
         arama_oran = 0.5 if arama_listesi else 0.0
     arama_oran = max(0.0, min(1.0, arama_oran))
-    medya_hazirla()
-    baslangic = time.time()
-    bitis = baslangic + dakika * 60
-    paketler, metinler = ekran_oku()
-    if PAKET not in paketler:
-        cagir("POST", "/open_app", package=PAKET); time.sleep(4)
-        paketler, metinler = ekran_oku()
-    if PAKET not in paketler:
-        sys.exit(f"TikTok ön planda değil: {sorted(paketler)}")
-    d = durum(metinler)
-    if d == "uyari":
-        sys.exit("TikTok akışta değil (uyarı veya farklı ekran): " + " | ".join(metinler)[:200])
-    if d != "feed":
-        d, paketler, metinler = akis_kurtar()
-        if d != "feed":
-            sys.exit("TikTok akışta değil (uyarı veya farklı ekran): " + " | ".join(metinler)[:200])
     durum_d = {"kayitlar": [], "adaylar": [], "sayi": 0, "yorum_sayi": 0, "yorum_hesaplar": set()}
-    ayarlar = {"begeni_oran": begeni_oran, "yorum_oran": yorum_oran, "yorum_max": yorum_max}
-    durdu = False
-    if arama_listesi and arama_oran > 0:
-        arama_bitis = baslangic + (bitis - baslangic) * arama_oran
-        tamam, mesaj = arama_fazi(arama_bitis, bitis, arama_listesi, ayarlar, durum_d)
-        if not tamam:
-            print("Durdu: " + mesaj); durdu = True
-    if not durdu:
-        kod, mesaj = _gez(bitis, "foryou", "feed", durum, ayarlar, durum_d, kurtar=akis_kurtar)
-        if kod != "tamam":
-            print("Durdu: " + mesaj)
-    kayitlar, adaylar = durum_d["kayitlar"], durum_d["adaylar"]
-    sayi, yorum_sayi = durum_d["sayi"], durum_d["yorum_sayi"]
-    if gunluk:
-        pathlib.Path(gunluk).parent.mkdir(parents=True, exist_ok=True)
-        with open(gunluk, "a", encoding="utf-8") as f:
-            for k in kayitlar: f.write(json.dumps(k, ensure_ascii=False) + "\n")
-        if adaylar:
-            kok = pathlib.Path(gunluk).parent
-            with open(kok / "tiktok-adaylar.jsonl", "a", encoding="utf-8") as f:
-                for k in adaylar: f.write(json.dumps(k, ensure_ascii=False) + "\n")
-            gun = time.strftime("%Y-%m-%d")
-            hepsi, gorulen = [], set()
-            for satir in (kok / "tiktok-adaylar.jsonl").read_text(encoding="utf-8").splitlines():
-                try: k = json.loads(satir)
-                except ValueError: continue
-                if k.get("tarih") != gun: continue
-                anahtar = (k.get("hesap"), k.get("aciklama"))
-                if anahtar in gorulen: continue
-                gorulen.add(anahtar); hepsi.append(k)
-            aday_dosya = kok / f"tiktok-adaylar-{gun}.md"
-            satirlar = ["# TikTok beğeni/yorum adayları — " + gun, ""]
-            for i, k in enumerate(hepsi, 1):
-                satirlar.append(f"{i}. [ ] **{k.get('hesap') or '?'}** ({k.get('begeni','')} beğeni) — {k.get('aciklama')}")
-            aday_dosya.write_text("\n".join(satirlar) + "\n", encoding="utf-8")
-    print(json.dumps({"ozet": f"{sayi} video izlendi", "dakika": dakika,
-                      "aday": len(adaylar),
-                      "begendi": sum(1 for k in kayitlar if k.get("begendi")),
-                      "yorum": yorum_sayi}, ensure_ascii=False))
+    eski = {s: signal.signal(s, _sonlandir) for s in (signal.SIGTERM, signal.SIGHUP)}
+    # Uyarı, hata veya SIGTERM ile çıkılsa da günlük yazılır ve tablet uyutulur.
+    try:
+        medya_hazirla()
+        baslangic = time.time()
+        bitis = baslangic + dakika * 60
+        paketler, metinler = ekran_oku()
+        if PAKET not in paketler:
+            cagir("POST", "/open_app", package=PAKET); time.sleep(4)
+            paketler, metinler = ekran_oku()
+        if PAKET not in paketler:
+            sys.exit(f"TikTok ön planda değil: {sorted(paketler)}")
+        d = durum(metinler)
+        if d == "uyari":
+            sys.exit("TikTok akışta değil (uyarı veya farklı ekran): " + " | ".join(metinler)[:200])
+        if d != "feed":
+            d, paketler, metinler = akis_kurtar()
+            if d != "feed":
+                sys.exit("TikTok akışta değil (uyarı veya farklı ekran): " + " | ".join(metinler)[:200])
+        ayarlar = {"begeni_oran": begeni_oran, "yorum_oran": yorum_oran, "yorum_max": yorum_max}
+        durdu = False
+        if arama_listesi and arama_oran > 0:
+            arama_bitis = baslangic + (bitis - baslangic) * arama_oran
+            tamam, mesaj = arama_fazi(arama_bitis, bitis, arama_listesi, ayarlar, durum_d)
+            if not tamam:
+                print("Durdu: " + mesaj); durdu = True
+        if not durdu:
+            kod, mesaj = _gez(bitis, "foryou", "feed", durum, ayarlar, durum_d, kurtar=akis_kurtar)
+            if kod != "tamam":
+                print("Durdu: " + mesaj)
+    finally:
+        for s in eski:
+            signal.signal(s, signal.SIG_IGN)
+        try:
+            kayit_yaz(gunluk, durum_d)
+        finally:
+            uyut()
+            for s, onceki in eski.items():
+                signal.signal(s, onceki)
+    print(json.dumps({"ozet": f"{durum_d['sayi']} video izlendi", "dakika": dakika,
+                      "aday": len(durum_d["adaylar"]),
+                      "begendi": sum(1 for k in durum_d["kayitlar"] if k.get("begendi")),
+                      "yorum": durum_d["yorum_sayi"]}, ensure_ascii=False))
 
 if __name__ == "__main__":
     main()
