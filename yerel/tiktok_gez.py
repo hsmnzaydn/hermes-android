@@ -595,7 +595,8 @@ def video_sekmesine_git():
         return "videos_sekmesi_yok", paketler, metinler
     if not dokun_xy(tekil[0]):
         return "videos_dokunulmadi", paketler, metinler
-    time.sleep(random.uniform(1.1, 1.7))
+    # 21.12 canlı: sekme geçişi ve erişilebilirlik ağacı geç güncelleniyor.
+    time.sleep(random.uniform(3.0, 4.0))
     paketler, metinler = ekran_oku(2)
     if PAKET not in paketler:
         paketler, metinler = _tiktok_uyandir()
@@ -648,17 +649,14 @@ def ilk_videoyu_ac():
             if PAKET not in paketler:
                 return "paket", paketler, metinler
             d = durum_arama(metinler)
-            if d in ("uyari", "kamera"):
-                return d, paketler, metinler
-            if d == "arama_akis":
-                return d, paketler, metinler
-            time.sleep(1.0)
-            paketler, metinler = ekran_oku(2)
-            if PAKET not in paketler:
-                paketler, metinler = _tiktok_uyandir()
-            if PAKET not in paketler:
-                return "paket", paketler, metinler
-            return durum_arama(metinler), paketler, metinler
+            if d == "arama_sonuc":
+                time.sleep(2.0)
+                paketler, metinler = ekran_oku(2)
+                d = durum_arama(metinler)
+                # Kart yüklenmeden dokunulmuş olabilir: hâlâ sonuçlardaysa yeniden dene.
+                if d == "arama_sonuc" and deneme < 2:
+                    continue
+            return d, paketler, metinler
         if deneme < 2:
             time.sleep(1.0)
             paketler, metinler = ekran_oku(2)

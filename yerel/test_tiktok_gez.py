@@ -641,6 +641,28 @@ class AramaSaglamlikTest(unittest.TestCase):
         secilen = tg._etiketsiz_arama_simgesi([simge(0, "live"), simge(2441, "ara")])
         self.assertEqual([x["nodeId"] for x in secilen], ["ara"])
 
+    def test_kart_dokunusu_tutmazsa_yeniden_dener(self):
+        kart = dugum(text="", clickable=True, node_id="kart")
+        kart["bounds"] = {"left": 17, "top": 883, "right": 636, "bottom": 1600}
+        dokunus = []
+
+        def cagir(m, yol, **b):
+            dokunus.append(yol)
+            return {"data": {"success": True}}
+
+        def ekran():
+            if len(dokunus) < 2:
+                return {tg.PAKET}, ["Top", "Videos", "Users", "bash"]
+            return {tg.PAKET}, self.VIDEO + ["Add comment..."]
+
+        with mock.patch.object(tg, "ekran", ekran), \
+                mock.patch.object(tg, "dugumler", lambda: [kart]), \
+                mock.patch.object(tg, "cagir", cagir), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            d, _, _ = tg.ilk_videoyu_ac()
+        self.assertEqual(d, "arama_akis")
+        self.assertEqual(dokunus, ["/tap", "/tap"])
+
     def test_arama_simgesi_yoksa_for_you_surer(self):
         akis = ["For You", "Like video 2", "Comment 4"]
         with mock.patch.object(tg, "arama_terim_sec", return_value=["linux"]), \
