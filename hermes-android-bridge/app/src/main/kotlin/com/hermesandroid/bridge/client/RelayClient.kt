@@ -2,6 +2,8 @@ package com.hermesandroid.bridge.client
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Log
 import com.hermesandroid.bridge.BridgeApplication
 import com.hermesandroid.bridge.BuildConfig
@@ -44,6 +46,16 @@ object RelayClient {
     private const val KEY_LEGACY_PAIRING_CODE = "relay_pairing_code"
     private const val MAX_BACKOFF_MS = 30_000L
     private const val MAX_RETRIES = 5
+
+    // --- Sleep-proof keepalive (see RelayWake) ---
+    /** How often a connected, sleeping device wakes to prove its socket is alive. */
+    internal const val KEEPALIVE_INTERVAL_MS = 15 * 60_000L
+    /** Wake-lock ceiling for one dial or probe; released as soon as it settles. */
+    private const val WAKE_HOLD_MS = 30_000L
+    /** Upgrade-response header of a relay that answers [KEEPALIVE_FRAME]. */
+    internal const val KEEPALIVE_HEADER = "X-Hermes-Keepalive"
+    private const val KEEPALIVE_FRAME = """{"type":"keepalive"}"""
+    private const val KEEPALIVE_ACK_TYPE = "keepalive_ack"
 
     // --- Termux revival watchdog ---
     // When the relay is unreachable past these thresholds, fire the
@@ -145,8 +157,10 @@ object RelayClient {
         "/data/data/com.termux/files/home/.termux/boot/start-hermes.sh"
 
     private val gson = Gson()
+    // The ping timer runs on uptime, so it only fires while the CPU is awake;
+    // asleep, the relay's 30 s heartbeat and the keepalive alarm cover liveness.
     private val client = OkHttpClient.Builder()
-        .pingInterval(java.time.Duration.ofSeconds(20))
+        .pingInterval(java.time.Duration.ofSeconds(30))
         .build()
 
     private var webSocket: WebSocket? = null
@@ -213,6 +227,17 @@ object RelayClient {
     @Volatile
     private var inSlowRetry: Boolean = false
 
+    /** The relay of the open session advertised [KEEPALIVE_HEADER]. */
+    @Volatile
+    private var keepaliveSupported: Boolean = false
+
+    /** A probe is out and its ack has not arrived yet. */
+    @Volatile
+    private var keepaliveAwaiting: Boolean = false
+
+    /** Test seam: how long a probe waits for its ack before dropping the socket. */
+    internal var keepaliveAckTimeoutMs: Long = 10_000L
+
     /** HTTP 401/403 = credential failure: terminal, never slow-retried. */
     internal fun isAuthFailure(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
 
@@ -240,6 +265,7 @@ object RelayClient {
     fun init(context: Context) {
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         appContext = context.applicationContext
+        RelayWake.init(context)
         // AUTH-1: drop the pre-fix duplicate code store; a rotated code must not
         // leave the previous one readable on disk.
         prefs?.edit()?.remove(KEY_LEGACY_PAIRING_CODE)?.apply()
@@ -281,6 +307,10 @@ object RelayClient {
         inSlowRetry = false
 
         scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        // Foreground for as long as a connection is wanted, not only while one is
+        // open: a reconnecting process that is merely cached loses its network in
+        // Doze and is the first thing an OEM battery manager freezes.
+        promoteService()
         connector(serverUrl, code)
     }
 
@@ -380,6 +410,9 @@ object RelayClient {
         reconnectPending = false
         reconnectPolicy.reset()
         inSlowRetry = false
+        keepaliveSupported = false
+        keepaliveAwaiting = false
+        RelayWake.cancel()
         sessionStartedNs = 0L
         generation++
         webSocket?.close(1000, "Client disconnecting")
@@ -391,8 +424,14 @@ object RelayClient {
         notifyStatus(false, "Disconnected")
     }
 
-    /** Try to auto-connect if server URL was previously saved. */
+    /**
+     * Try to auto-connect if server URL was previously saved. A no-op while a
+     * connection is already wanted: the process start, the accessibility service
+     * and the boot receiver all call this, and only the first may dial.
+     */
+    @Synchronized
     fun autoConnect() {
+        if (shouldReconnect) return
         val url = serverUrl
         val code = pairingCode
         if (!url.isNullOrBlank() && !code.isNullOrBlank()) {
@@ -400,6 +439,112 @@ object RelayClient {
             connect(url, code)
         }
     }
+
+    /** The accessibility service came up: re-arm, and hold foreground if wanted. */
+    @Synchronized
+    fun onServiceReady() {
+        autoConnect()
+        if (shouldReconnect) promoteService()
+    }
+
+    private fun promoteService() {
+        try {
+            BridgeAccessibilityService.instance?.startForeground()
+        } catch (e: RuntimeException) {
+            // SecurityException, or ForegroundServiceStartNotAllowedException.
+            Log.w(TAG, "Could not promote bridge service to foreground: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** Registered once by the Application. A network callback never creates a session. */
+    fun observeNetwork(context: Context) {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = onNetworkAvailable()
+            })
+        } catch (_: RuntimeException) {
+            Log.w(TAG, "Network callback unavailable, relying on timed retries")
+        }
+    }
+
+    /** Wi-Fi came back: dial now instead of waiting out a backoff tuned for a dead relay. */
+    @Synchronized
+    internal fun onNetworkAvailable() {
+        if (reconnectPending) redialNow()
+    }
+
+    /**
+     * [RelayWake] alarm. Disconnected: the backoff coroutine counts uptime and
+     * stalls while the device sleeps, so dial now. Connected: probe the socket,
+     * because a half-open one looks exactly like a quiet one from this side.
+     */
+    @Synchronized
+    internal fun onWakeAlarm() {
+        if (!shouldReconnect) {
+            RelayWake.cancel()
+            return
+        }
+        val ws = webSocket
+        when {
+            isConnected && ws != null -> {
+                RelayWake.schedule(KEEPALIVE_INTERVAL_MS)
+                probeKeepalive(ws)
+            }
+            reconnectPending -> redialNow()
+            // A dial is in flight; its callback reschedules. This alarm is the
+            // backstop should that callback never come.
+            else -> RelayWake.schedule(MAX_BACKOFF_MS)
+        }
+    }
+
+    /** Fire the pending reconnect immediately, under the wake lock. */
+    private fun redialNow() {
+        val url = serverUrl
+        val code = pairingCode
+        if (url.isNullOrBlank() || code.isNullOrBlank()) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        RelayWake.hold(WAKE_HOLD_MS)
+        beginReconnectAttempt(url, code)
+    }
+
+    private fun probeKeepalive(ws: WebSocket) {
+        // An older relay would log every probe as a malformed frame and never
+        // answer, which would read as a dead socket. Probe only relays that say so.
+        if (!keepaliveSupported) return
+        val activeScope = scope ?: return
+        val probeGeneration = generation
+        keepaliveAwaiting = true
+        RelayWake.hold(WAKE_HOLD_MS)
+        if (!ws.send(KEEPALIVE_FRAME)) {
+            // Already closing: its onClosed/onFailure schedules the reconnect.
+            keepaliveAwaiting = false
+            return
+        }
+        activeScope.launch {
+            delay(keepaliveAckTimeoutMs)
+            synchronized(this@RelayClient) {
+                if (probeGeneration != generation || !keepaliveAwaiting) return@synchronized
+                keepaliveAwaiting = false
+                Log.w(TAG, "Keepalive unanswered, dropping the half-open socket")
+                // Drives this socket's onFailure, which schedules the reconnect.
+                webSocket?.cancel()
+            }
+        }
+    }
+
+    private fun onKeepaliveAck() = synchronized(this) {
+        keepaliveAwaiting = false
+        RelayWake.release()
+    }
+
+    private fun isKeepaliveAck(text: String): Boolean =
+        text.length < 64 && text.contains(KEEPALIVE_ACK_TYPE) && try {
+            JsonParser.parseString(text).asJsonObject.get("type")?.asString == KEEPALIVE_ACK_TYPE
+        } catch (_: RuntimeException) {
+            false
+        }
 
     private fun doConnect(serverUrl: String, pairingCode: String) {
         val myGeneration = ++generation
@@ -416,10 +561,10 @@ object RelayClient {
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
 
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(RelayClient) {
                 if (myGeneration != generation) {
                     webSocket.cancel()
-                    return
+                    return@synchronized
                 }
                 Log.i(TAG, "WebSocket connected to ${buildWsUrl(serverUrl)}")
                 isConnected = true
@@ -434,15 +579,21 @@ object RelayClient {
                 // session proves stable (see endSession), so a relay that
                 // accepts and instantly drops us can't retry forever.
                 sessionStartedNs = System.nanoTime()
-                try {
-                    BridgeAccessibilityService.instance?.startForeground()
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "Could not promote bridge service to foreground", e)
-                }
+                keepaliveSupported = response.header(KEEPALIVE_HEADER) == "1"
+                keepaliveAwaiting = false
+                // The dial is done: drop the wake lock, and replace the backoff
+                // alarm with the keepalive one.
+                RelayWake.release()
+                RelayWake.schedule(KEEPALIVE_INTERVAL_MS)
+                promoteService()
                 notifyStatus(true, "Connected to $serverUrl")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (myGeneration == generation && isKeepaliveAck(text)) {
+                    onKeepaliveAck()
+                    return
+                }
                 scope?.launch {
                     handleMessage(webSocket, text)
                 }
@@ -527,6 +678,7 @@ object RelayClient {
             sessionStartedNs = 0L
             webSocket?.cancel()
             webSocket = null
+            RelayWake.cancel()
             notifyStatus(false, "Failed to connect after ${reconnectPolicy.limit} attempts. Tap Connect to retry.")
             maybeFireTermuxRevival()
             return
@@ -554,6 +706,12 @@ object RelayClient {
             maybeFireTermuxRevival()
         }
 
+        // The coroutine below counts uptime; the alarm counts wall time and wakes
+        // the CPU, so whichever comes first dials. Fast retries are short enough
+        // to stay awake through; slow ones sleep until the alarm.
+        RelayWake.schedule(backoff)
+        if (slowRetry) RelayWake.release() else RelayWake.hold(backoff + WAKE_HOLD_MS)
+
         reconnectJob = activeScope.launch {
             if (slowRetry) {
                 Log.i(TAG, "Reconnecting in ${backoff}ms... (slow retry, relay unreachable)")
@@ -563,7 +721,13 @@ object RelayClient {
                 notifyStatus(false, "Reconnecting in ${backoff / 1000}s... (attempt $attempt/${reconnectPolicy.limit})")
             }
             backoffDelay(backoff)
-            beginReconnectAttempt(url, code)
+            val self = coroutineContext[Job]
+            // An alarm or a returning network may already have fired this attempt
+            // (redialNow clears reconnectJob); cancellation alone cannot stop a
+            // coroutine already past its last suspension point.
+            synchronized(this@RelayClient) {
+                if (reconnectJob === self) beginReconnectAttempt(url, code)
+            }
         }
     }
 

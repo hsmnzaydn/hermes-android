@@ -7,6 +7,7 @@ import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
@@ -51,6 +52,7 @@ class MainActivity : Activity() {
     private lateinit var switchOverlay: Switch
     private lateinit var switchScreenRecord: Switch
     private lateinit var switchRevival: Switch
+    private lateinit var switchBattery: Switch
     private lateinit var switchDevServer: Switch
     private lateinit var tvPairingCode: TextView
     private lateinit var btnRegenerate: Button
@@ -80,6 +82,7 @@ class MainActivity : Activity() {
         switchOverlay = findViewById(R.id.switchOverlay)
         switchScreenRecord = findViewById(R.id.switchScreenRecord)
         switchRevival = findViewById(R.id.switchRevival)
+        switchBattery = findViewById(R.id.switchBattery)
         switchDevServer = findViewById(R.id.switchDevServer)
         tvPairingCode = findViewById(R.id.tvPairingCode)
         btnRegenerate = findViewById(R.id.btnRegenerate)
@@ -213,18 +216,40 @@ class MainActivity : Activity() {
             ).show()
         }
 
+        // Battery-optimized apps lose the network in Doze and get their alarms
+        // deferred, which is how a sleeping tablet dropped the relay for hours.
+        // Granting is one system dialog; revoking is only possible in Settings.
+        switchBattery.setOnCheckedChangeListener { _, isChecked ->
+            if (isChecked == isIgnoringBatteryOptimizations()) return@setOnCheckedChangeListener
+            startActivity(
+                if (isChecked) {
+                    Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName")
+                    )
+                } else {
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                }
+            )
+        }
+
     }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean =
+        getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
 
     private fun updatePermissionSwitches() {
         switchAccessibility.setOnCheckedChangeListener(null)
         switchOverlay.setOnCheckedChangeListener(null)
         switchScreenRecord.setOnCheckedChangeListener(null)
         switchRevival.setOnCheckedChangeListener(null)
+        switchBattery.setOnCheckedChangeListener(null)
         switchDevServer.setOnCheckedChangeListener(null)
 
         switchAccessibility.isChecked = BridgeAccessibilityService.instance != null
         switchOverlay.isChecked = Settings.canDrawOverlays(this)
         switchScreenRecord.isChecked = ScreenRecorder.hasPermission()
+        switchBattery.isChecked = isIgnoringBatteryOptimizations()
         // Finding #1: dev server is OFF by default; reflect actual state.
         switchDevServer.isChecked = BridgeServer.isRunning()
         switchRevival.isChecked =

@@ -32,6 +32,9 @@ class BridgeAccessibilityService : AccessibilityService() {
                     AccessibilityServiceInfo.DEFAULT
             notificationTimeout = 100
         }
+        // The process may have dialled before the system bound this service, in
+        // which case onOpen found no service to promote to foreground.
+        RelayClient.onServiceReady()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

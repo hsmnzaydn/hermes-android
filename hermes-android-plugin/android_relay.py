@@ -24,6 +24,7 @@ Command JSON format:
 # to enable wss:// connections. Without these, the relay uses plaintext http.
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -782,7 +783,8 @@ async def _handle_ws(request: web.Request, state: _RelayState) -> web.WebSocketR
     # holds.
     authenticated_with = expected_code
 
-    ws = web.WebSocketResponse(heartbeat=15.0)
+    ws = web.WebSocketResponse(heartbeat=_PHONE_HEARTBEAT_S)
+    ws.headers[_KEEPALIVE_HEADER] = "1"  # sent with the 101 by prepare()
     await ws.prepare(request)
 
     # Only one phone at a time — kick previous if any. Swap the reference under
@@ -817,23 +819,38 @@ async def _handle_ws(request: web.Request, state: _RelayState) -> web.WebSocketR
         task.add_done_callback(state.close_tasks.discard)
 
     logger.info("Phone connected from %s", request.remote)
+    connected_at = asyncio.get_running_loop().time()
 
     try:
         async for msg in ws:
             if msg.type == aiohttp.WSMsgType.TEXT:
-                await _on_phone_message(state, msg.data)
+                await _on_phone_message(state, msg.data, ws)
             elif msg.type == aiohttp.WSMsgType.BINARY:
                 await _on_phone_binary(state, msg.data)
             elif msg.type == aiohttp.WSMsgType.ERROR:
                 logger.error("Phone WS error: %s", ws.exception())
                 break
     finally:
+        # Why a session ended is the one thing a later "tablet went away" report
+        # needs: a heartbeat timeout (phone asleep / Wi-Fi gone) and a clean close
+        # from the phone look identical without it. Class name only — the
+        # exception text can carry the peer address.
+        error = ws.exception()
+        logger.info(
+            "Phone disconnected from %s after %ds (close code %s%s)",
+            request.remote,
+            asyncio.get_running_loop().time() - connected_at,
+            getattr(ws, "close_code", None),
+            f", {type(error).__name__}" if error is not None else "",
+        )
         await _cleanup_phone(state, reason="phone disconnected", expected_ws=ws)
 
     return ws
 
 
-async def _on_phone_message(state: _RelayState, raw: str) -> None:
+async def _on_phone_message(
+    state: _RelayState, raw: str, ws: web.WebSocketResponse | None = None
+) -> None:
     """Route an incoming message from the phone to the matching pending future."""
     try:
         data = json.loads(raw)
@@ -841,6 +858,18 @@ async def _on_phone_message(state: _RelayState, raw: str) -> None:
         # Never log the content: phone messages carry screen text, contacts,
         # SMS and location (AGENTS.md: strip PII from logs).
         logger.warning("Non-JSON message from phone (%d chars)", len(raw))
+        return
+
+    # Liveness probe from a phone that woke from deep sleep: answer on the socket
+    # it arrived on. A phone whose socket went half-open while it slept gets no
+    # answer, gives up on that socket and redials instead of waiting for a pong
+    # its sleeping ping timer will never ask for.
+    if isinstance(data, dict) and data.get("type") == "keepalive":
+        reply_ws = ws if ws is not None else state.phone_ws
+        if reply_ws is not None and not reply_ws.closed:
+            # Closing underneath us: the read loop ends the session.
+            with contextlib.suppress(ConnectionError):
+                await reply_ws.send_str(_KEEPALIVE_ACK)
         return
 
     # Valid JSON need not be an object; `.get` on a list would raise here and
@@ -954,6 +983,16 @@ async def _fail_inflight(state: _RelayState, reason: str) -> None:
 # ── HTTP handler (tool side) ─────────────────────────────────────────────────
 
 _RESPONSE_TIMEOUT = 30  # seconds
+
+# Phone socket heartbeat. aiohttp pings every _PHONE_HEARTBEAT_S and drops the
+# phone when no pong arrives within half of it. 15 s (7.5 s pong window) woke a
+# sleeping tablet four times a minute and was tight for Wi-Fi power save; 30 s
+# halves the wakeups and still notices a dead phone within ~45 s.
+_PHONE_HEARTBEAT_S = 30.0
+# Upgrade-response header telling the phone this relay answers keepalive probes.
+# Older relays omit it, and the phone then never probes (no unknown-frame noise).
+_KEEPALIVE_HEADER = "X-Hermes-Keepalive"
+_KEEPALIVE_ACK = '{"type":"keepalive_ack"}'
 
 
 async def _handle_http(

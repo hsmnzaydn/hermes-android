@@ -441,7 +441,7 @@ class RelayClientRelayTest {
     /**
      * Transport failure (nothing listening: HTTP 0, connection refused)
      * must NOT stop at the fast budget: after 1s/2s/4s/8s/16s the client
-     * keeps retrying every 30s until the user taps Disconnect — a relay,
+     * keeps retrying (30 s doubling to 2 min) until the user taps Disconnect — a relay,
      * Wi-Fi or Mac that is down for >30s must not leave the tablet dead
      * until a manual Connect. Disconnect cancels the slow retry too.
      */
@@ -465,9 +465,10 @@ class RelayClientRelayTest {
             listOf(1000L, 2000L, 4000L, 8000L, 16000L),
             seenBackoffs.subList(0, 5),
         )
-        assertTrue(
-            "every post-budget wait must be the 30s slow interval: ${seenBackoffs.drop(5)}",
-            seenBackoffs.drop(5).all { it == 30_000L },
+        assertEquals(
+            "slow retry starts at 30s and doubles to its 2 min cap: ${seenBackoffs.drop(5)}",
+            listOf(30_000L, 60_000L, 120_000L, 120_000L),
+            seenBackoffs.subList(5, 9),
         )
         assertTrue(
             "no terminal give-up status on a transport failure: ${statuses.map { it.second }}",
