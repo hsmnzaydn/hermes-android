@@ -432,5 +432,435 @@ class AkisKurtarmaTest(unittest.TestCase):
         self.assertEqual([y for _, y, _ in cagrilar], ["/swipe"])
 
 
+class AramaTerimTest(unittest.TestCase):
+    def test_arama_bayragi_virgullu_liste(self):
+        self.assertEqual(tg.arama_terimleri(["--arama", "linux,kali linux,ubuntu,terminal,bash"]),
+                         ["linux", "kali linux", "ubuntu", "terminal", "bash"])
+        self.assertEqual(tg.arama_terimleri([]), [])
+        self.assertEqual(tg.arama_terimleri(["--arama", " linux , , linux, ubuntu "]), ["linux", "ubuntu"])
+
+    def test_kosu_basinda_1_veya_2_terim_secer(self):
+        with mock.patch.object(tg.random, "randint", return_value=2) as r:
+            secilen = tg.arama_terim_sec(["linux", "ubuntu", "bash"])
+        r.assert_called_once_with(1, 2)
+        self.assertEqual(len(secilen), 2)
+        self.assertTrue(set(secilen) <= {"linux", "ubuntu", "bash"})
+        self.assertEqual(len(set(secilen)), 2)
+        with mock.patch.object(tg.random, "randint", return_value=1):
+            self.assertEqual(len(tg.arama_terim_sec(["linux"])), 1)
+        self.assertEqual(tg.arama_terim_sec([]), [])
+
+
+class AramaDurumTest(unittest.TestCase):
+    def test_arama_ekranlari(self):
+        self.assertEqual(tg.durum_arama(["Search", "Cancel", "Recent searches"]), "arama_giris")
+        self.assertEqual(tg.durum_arama(["Top", "Videos", "Users", "Sounds", "Hashtags", "linux"]), "arama_sonuc")
+        self.assertEqual(tg.durum_arama(["@u", "Like video 10 likes", "Comment 4",
+                                         "u profile", "Linux terminal tips for beginners long description"]),
+                         "arama_akis")
+        self.assertEqual(tg.durum_arama(["Verify your account", "Search"]), "uyari")
+        self.assertEqual(tg.durum_arama(["CREATE", "Camera", "Flip"]), "kamera")
+        self.assertEqual(tg.durum_arama(["For You", "Like video 2", "Comment 4", "x profile"]), "feed")
+        # Açıklamada "follow back" geçse bile video kontrolleri varsa arama akışıdır.
+        self.assertEqual(tg.durum_arama(["@u", "Like video 5", "Comment 2", "u profile",
+                                         "Follow back if you love linux terminal tips"]), "arama_akis")
+
+    def test_kamera_ekrani_ayrimi(self):
+        self.assertTrue(tg.kamera_ekrani(["Flip", "CAMERA"]))
+        self.assertTrue(tg.kamera_ekrani(["CREATE", "Camera"]))
+        self.assertFalse(tg.kamera_ekrani(["For You", "Like video 2", "Comment 4", "camera"]))
+        self.assertEqual(tg.durum(["Flip", "CAMERA"]), "kamera")
+
+    def test_arama_akisinda_kaydirma_ilerler(self):
+        konum = {"swipe": 0}
+
+        def ekran():
+            v = 1 if konum["swipe"] == 0 else 2
+            return ({"com.zhiliaoapp.musically"},
+                    ["@u", "Like video " + str(v), "Comment 4", "u profile",
+                     "Linux terminal tips for beginners description long " + str(v)])
+
+        def cagir(m, yol, **b):
+            if yol == "/swipe":
+                konum["swipe"] += 1
+            return {"data": {"success": True}}
+
+        with mock.patch.object(tg, "ekran", ekran), \
+                mock.patch.object(tg, "cagir", cagir), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            ilk = tg.video_imzasi(ekran()[1])
+            d, ilerledi, _, metinler, _ = tg.kaydir_ve_dogrula(
+                ilk, "short", hedef="arama_akis", kontrol=tg.durum_arama, kurtar=None)
+        self.assertEqual(d, "arama_akis")
+        self.assertTrue(ilerledi)
+        self.assertIn("Linux terminal tips for beginners description long 2", " | ".join(metinler))
+
+    def test_arama_akisinda_uyarida_durur_ve_kurtarma_denedmez(self):
+        cagrilar = []
+
+        def cagir(m, yol, **b):
+            cagrilar.append((m, yol, b))
+            return {"data": {"success": True}}
+
+        with mock.patch.object(tg, "ekran", lambda: ({"com.zhiliaoapp.musically"},
+                                                      ["Verify your account", "Like video 1", "Comment 2"])), \
+                mock.patch.object(tg, "cagir", cagir), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            d, ilerledi, _, _, _ = tg.kaydir_ve_dogrula(
+                ("x",), "short", hedef="arama_akis", kontrol=tg.durum_arama, kurtar=None)
+        self.assertEqual(d, "uyari")
+        self.assertFalse(ilerledi)
+        self.assertEqual([y for _, y, _ in cagrilar], ["/swipe"])
+
+
+class SahteAramaTableti:
+    """Arama akışı için durum makinesi: /tap koordinatına göre ekran değişir."""
+
+    def __init__(self):
+        self.durum = "feed"
+        self.tap = []
+        self.yaz = []
+        self.tus = []
+        self.hatali_ekran = None  # "uyari" gibi zorla ekran
+        self.kamera_sonrasi = "feed"
+
+    def _dugum(self, text, l, t, r, b, clickable=False, editable=False, node_id=None):
+        x = dugum(text=text, clickable=clickable, editable=editable,
+                  node_id=node_id or (text or "n"))
+        x["bounds"] = {"left": l, "top": t, "right": r, "bottom": b}
+        return x
+
+    def agac(self):
+        if self.hatali_ekran == "uyari":
+            return [self._dugum("Verify your account", 100, 100, 900, 200)]
+        if self.durum == "feed":
+            return [self._dugum("Search", 2390, 70, 2510, 190, clickable=True, node_id="arama_ikonu")]
+        if self.durum == "giris":
+            return [self._dugum("Search", 100, 80, 2200, 190, editable=True, node_id="giris_alani")]
+        if self.durum == "oneri":
+            return [self._dugum("Search", 2250, 1400, 2520, 1560, clickable=True, node_id="klavye_ara")]
+        if self.durum in ("sonuc", "videos"):
+            ds = [self._dugum("Videos", 300, 150, 500, 240, clickable=True, node_id="videos_sekmesi")]
+            if self.durum == "videos":
+                ds.append(self._dugum("Linux terminal 1.2M likes", 100, 450, 800, 1100,
+                                      clickable=True, node_id="ilk_video"))
+            return ds
+        if self.durum == "kamera":
+            return [self._dugum("Close", 40, 110, 100, 170, clickable=True, node_id="kapat")]
+        return []
+
+    def ekran(self):
+        if self.hatali_ekran == "uyari":
+            return ({"com.zhiliaoapp.musically"}, ["Verify your account", "Search"])
+        if self.durum == "feed":
+            return ({"com.zhiliaoapp.musically"},
+                    ["For You", "@u", "Like video 2", "Comment 4", "u profile",
+                     "Linux terminal tips for beginners long description"])
+        if self.durum == "giris":
+            return ({"com.zhiliaoapp.musically"}, ["Search", "Cancel", "Recent searches"])
+        if self.durum == "oneri":
+            return ({"com.zhiliaoapp.musically"}, ["Search", "linux", "Search for linux"])
+        if self.durum in ("sonuc", "videos"):
+            return ({"com.zhiliaoapp.musically"},
+                    ["Top", "Videos", "Users", "Sounds", "Hashtags", "linux"])
+        if self.durum == "kamera":
+            return ({"com.zhiliaoapp.musically"}, ["CREATE", "Camera", "Flip"])
+        if self.durum == "akis":
+            return ({"com.zhiliaoapp.musically"},
+                    ["@linuxuser", "Like video 10 likes", "Comment 4", "linuxuser profile",
+                     "Linux terminal tips and tricks for beginners long description"])
+        return (set(), [])
+
+    def cagir(self, m, yol, **b):
+        if yol == "/tap":
+            xy = (b.get("x"), b.get("y"))
+            self.tap.append(xy)
+            if xy == (2450, 130) and self.durum == "feed":
+                self.durum = "kamera" if self.kamera_sonrasi == "kamera" else "giris"
+            elif xy == (1150, 135):
+                pass
+            elif xy == (2385, 1480) and self.durum == "oneri":
+                self.durum = "sonuc"
+            elif xy == (400, 195) and self.durum == "sonuc":
+                self.durum = "videos"
+            elif xy == (450, 775) and self.durum == "videos":
+                self.durum = "akis"
+            elif xy == (70, 140) and self.durum == "kamera":
+                self.durum = self.kamera_sonrasi
+            elif self.durum == "kamera":
+                self.durum = self.kamera_sonrasi
+            return {"data": {"success": True}}
+        if yol == "/type":
+            self.yaz.append(b)
+            if self.durum == "giris":
+                self.durum = "oneri"
+            return {"data": {"success": True}}
+        if yol == "/press_key":
+            self.tus.append(b.get("key"))
+            if b.get("key") == "back":
+                if self.durum == "akis":
+                    self.durum = "videos"
+                elif self.durum == "videos":
+                    self.durum = "sonuc"
+                elif self.durum == "sonuc":
+                    self.durum = "giris"
+                elif self.durum == "giris":
+                    self.durum = "feed"
+            return {"data": {"success": True}}
+        return {"data": {"success": True}}
+
+    def calistir(self, fn):
+        with mock.patch.object(tg, "ekran", self.ekran), \
+                mock.patch.object(tg, "dugumler", self.agac), \
+                mock.patch.object(tg, "cagir", self.cagir), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            return fn()
+
+
+class AramaSaglamlikTest(unittest.TestCase):
+    VIDEO = ["@u", "Like video 5", "Comment 2", "u profile", "Linux terminal tips long description"]
+
+    def test_videonun_altindaki_yorum_cubugu_panel_sayilmaz(self):
+        self.assertEqual(tg.durum_arama(self.VIDEO + ["Add comment..."]), "arama_akis")
+        self.assertEqual(tg.durum_arama(self.VIDEO + ["Add comment...", "12 comments", "Reply"]), "yorum")
+
+    def test_live_karti_video_sayilmaz(self):
+        kartlar = []
+        for i, metin in enumerate(("LIVE now", "Linux terminal")):
+            x = dugum(text=metin, clickable=True, node_id=metin)
+            x["bounds"] = {"left": 100 + 800 * i, "top": 450, "right": 800 + 800 * i, "bottom": 1100}
+            kartlar.append(x)
+        self.assertEqual([tg.etiket(x) for x in tg._video_kartlari(kartlar)], ["Linux terminal"])
+
+    def test_etiketsiz_arama_simgesi_yalniz_sag_ustten_secilir(self):
+        def simge(sol, ad):
+            x = dugum(text="", clickable=True, node_id=ad)
+            x["className"] = "android.widget.ImageView"
+            x["bounds"] = {"left": sol, "top": 70, "right": sol + 119, "bottom": 189}
+            return x
+        secilen = tg._etiketsiz_arama_simgesi([simge(0, "live"), simge(2441, "ara")])
+        self.assertEqual([x["nodeId"] for x in secilen], ["ara"])
+
+    def test_arama_simgesi_yoksa_for_you_surer(self):
+        akis = ["For You", "Like video 2", "Comment 4"]
+        with mock.patch.object(tg, "arama_terim_sec", return_value=["linux"]), \
+                mock.patch.object(tg, "ekran_oku", lambda *a, **k: ({tg.PAKET}, akis)), \
+                mock.patch.object(tg, "aramaya_gir", lambda t: ("simge_yok", {tg.PAKET}, akis)), \
+                mock.patch.object(tg, "_gez") as gez, \
+                mock.patch("builtins.print"):
+            tamam, _ = tg.arama_fazi(1e12, 1.1e12, ["linux"], {}, {})
+        self.assertTrue(tamam)
+        gez.assert_not_called()
+
+
+class AramaGezinmeTest(unittest.TestCase):
+    def test_for_you_akisindan_aramaya_girip_ilk_videoyu_acar(self):
+        f = SahteAramaTableti()
+        d, paketler, metinler = f.calistir(lambda: tg.aramaya_gir("linux"))
+        self.assertEqual(d, "arama_akis")
+        self.assertIn("com.zhiliaoapp.musically", paketler)
+        self.assertIn("linuxuser", " | ".join(metinler))
+        # Arama ikonu -> giriş alanı -> klavye Search -> Videos sekmesi -> ilk video
+        self.assertIn((2450, 130), f.tap)
+        self.assertIn((2385, 1480), f.tap)
+        self.assertIn((400, 195), f.tap)
+        self.assertIn((450, 775), f.tap)
+        self.assertEqual(len(f.yaz), 1)
+        self.assertEqual(f.yaz[0].get("text"), "linux")
+        self.assertTrue(f.yaz[0].get("clearFirst"))
+
+    def test_arama_sirasinda_uyari_ekraninda_durur_ve_yazmaz(self):
+        # Akış değilse hiç dokunmadan durur.
+        f = SahteAramaTableti()
+        f.durum = "giris"
+        f.hatali_ekran = "uyari"
+        d, _, _ = f.calistir(lambda: tg.aramaya_gir("linux"))
+        self.assertEqual(d, "feed_degil")
+        self.assertEqual(f.tap, [])
+        self.assertEqual(f.yaz, [])
+        # Akıştayken arama ikonuna dokununca doğrulama ekranı gelirse yazmaz.
+        f2 = SahteAramaTableti()
+        orijinal = f2.cagir
+
+        def cagir(m, yol, **b):
+            r = orijinal(m, yol, **b)
+            if yol == "/tap" and b.get("x") == 2450 and b.get("y") == 130:
+                f2.hatali_ekran = "uyari"
+            return r
+
+        with mock.patch.object(tg, "ekran", f2.ekran), \
+                mock.patch.object(tg, "dugumler", f2.agac), \
+                mock.patch.object(tg, "cagir", cagir), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            d2, _, _ = tg.aramaya_gir("linux")
+        self.assertEqual(d2, "uyari")
+        self.assertEqual(f2.yaz, [])
+        self.assertEqual(f2.tap, [(2450, 130)])
+
+    def test_kamera_ekranindan_kapatir_ve_dogrular(self):
+        f = SahteAramaTableti()
+        f.durum = "kamera"
+        f.kamera_sonrasi = "feed"
+        d, paketler, metinler = f.calistir(lambda: tg.kameradan_cik())
+        self.assertEqual(d, "feed")
+        self.assertIn((70, 140), f.tap)  # Close düğümü
+        self.assertFalse(tg.kamera_ekrani(metinler))
+
+    def test_kamera_ekraninda_close_yoksa_x_koordinati_ve_geri_tusu_denenir(self):
+        f = SahteAramaTableti()
+        f.durum = "kamera"
+        f.agac = lambda: []
+        f.kamera_sonrasi = "feed"
+        d, _, _ = f.calistir(lambda: tg.kameradan_cik())
+        self.assertEqual(d, "feed")
+        self.assertIn((68, 140), f.tap)
+
+    def test_for_youya_don_geri_tuslariyla_doner(self):
+        f = SahteAramaTableti()
+        f.durum = "akis"
+        d, _, _ = f.calistir(lambda: tg.for_youya_don())
+        self.assertEqual(d, "feed")
+        self.assertEqual(f.tus, ["back", "back", "back", "back"])
+
+    def test_for_youya_don_uyarida_durur_ve_geriye_basmaz(self):
+        cagrilar = []
+
+        def cagir(m, yol, **b):
+            cagrilar.append((m, yol, b))
+            return {"data": {"success": True}}
+
+        with mock.patch.object(tg, "ekran", lambda: ({"com.zhiliaoapp.musically"},
+                                                      ["Verify your account", "For You"])), \
+                mock.patch.object(tg, "cagir", cagir), \
+                mock.patch.object(tg.time, "sleep", lambda s: None):
+            d, _, _ = tg.for_youya_don()
+        self.assertEqual(d, "uyari")
+        self.assertEqual(cagrilar, [])
+
+
+class AramaFaziTest(unittest.TestCase):
+    def _ayarlar(self):
+        return {"begeni_oran": 0.0, "yorum_oran": 0.0, "yorum_max": 2}
+
+    def _durum(self):
+        return {"kayitlar": [], "adaylar": [], "sayi": 0, "yorum_sayi": 0, "yorum_hesaplar": set()}
+
+    def test_video_kaydinda_kaynak_arama_terimi_ve_foryou(self):
+        metinler = ["For You", "@linuxcu", "Like video 12 likes", "Comment 3", "linuxcu profile",
+                    "Kali linux terminal tips for beginners long aciklama"]
+        durum_d = self._durum()
+        with mock.patch.object(tg, "dugumler", lambda: []), \
+                mock.patch("builtins.print"):
+            a, _ = tg.video_isle(metinler, "arama:kali linux", self._ayarlar(), durum_d)
+            b, _ = tg.video_isle(metinler, "foryou", self._ayarlar(), durum_d)
+        self.assertEqual(a["kaynak"], "arama:kali linux")
+        self.assertEqual(b["kaynak"], "foryou")
+        self.assertEqual([k["kaynak"] for k in durum_d["kayitlar"]], ["arama:kali linux", "foryou"])
+        self.assertEqual(len(durum_d["adaylar"]), 2)
+
+    def test_secime_gore_terimleri_gezer_ve_for_youya_doner(self):
+        cagrilar = []
+
+        def gez(bitis, kaynak, hedef, kontrol, ayarlar, durum_d, kurtar=None):
+            cagrilar.append((kaynak, hedef, kurtar, kontrol))
+            return "tamam", ""
+
+        def don():
+            cagrilar.append(("for_you",))
+            return "feed", {"com.zhiliaoapp.musically"}, ["For You", "Like video 2", "Comment 4"]
+
+        simdi = {"t": 1000.0}
+
+        def zaman():
+            simdi["t"] += 0.01
+            return simdi["t"]
+
+        with mock.patch.object(tg, "arama_terim_sec", return_value=["linux", "ubuntu"]), \
+                mock.patch.object(tg, "ekran_oku", lambda *a, **k: ({"com.zhiliaoapp.musically"},
+                        ["For You", "Like video 2", "Comment 4", "u profile", "Linux tips description long"])), \
+                mock.patch.object(tg, "aramaya_gir", lambda t: ("arama_akis", {"com.zhiliaoapp.musically"}, ["Linux"])), \
+                mock.patch.object(tg, "_gez", gez), \
+                mock.patch.object(tg, "for_youya_don", don), \
+                mock.patch.object(tg.time, "time", zaman):
+            tamam, mesaj = tg.arama_fazi(1050, 1100, ["linux", "ubuntu"], self._ayarlar(), self._durum())
+        self.assertTrue(tamam, mesaj)
+        kaynaklar = [c[0] for c in cagrilar]
+        self.assertEqual(kaynaklar, ["arama:linux", "for_you", "arama:ubuntu", "for_you"])
+        self.assertEqual(cagrilar[0][1], "arama_akis")
+        self.assertIs(cagrilar[0][2], None)  # arama akışında kurtarma yok
+        self.assertIs(cagrilar[0][3], tg.durum_arama)
+
+    def test_arama_gecisinde_uyarida_durur(self):
+        with mock.patch.object(tg, "arama_terim_sec", return_value=["linux"]), \
+                mock.patch.object(tg, "ekran_oku", lambda *a, **k: ({"com.zhiliaoapp.musically"},
+                        ["For You", "Like video 2", "Comment 4", "u profile", "Linux tips description long"])), \
+                mock.patch.object(tg, "aramaya_gir", lambda t: ("uyari", {"com.zhiliaoapp.musically"}, ["Verify your account"])), \
+                mock.patch.object(tg, "ekran", lambda: ({"com.zhiliaoapp.musically"}, ["For You"])):
+            tamam, mesaj = tg.arama_fazi(1e12, 1.1e12, ["linux"], self._ayarlar(), self._durum())
+        self.assertFalse(tamam)
+        self.assertIn("aramaya girilemedi", mesaj)
+        self.assertIn("uyari", mesaj)
+
+
+class MainAramaTest(unittest.TestCase):
+    def _calistir(self, argv, zaman=1000.0):
+        ciktilar = []
+        with mock.patch.object(tg, "ekran", lambda: ({"com.zhiliaoapp.musically"},
+                                                      ["For You", "Like video 2", "Comment 4", "u profile",
+                                                       "Linux terminal tips for beginners long"])), \
+                mock.patch.object(tg, "medya_hazirla"), \
+                mock.patch.object(tg.time, "time", lambda: zaman), \
+                mock.patch.object(tg.time, "sleep", lambda s: None), \
+                mock.patch.object(tg, "cagir", lambda *a, **k: {"data": {"success": True}}), \
+                mock.patch.object(tg.sys, "argv", ["tiktok_gez.py"] + argv), \
+                mock.patch.object(tg, "arama_fazi", return_value=(True, "")) as af, \
+                mock.patch.object(tg, "_gez", return_value=("tamam", "")) as gez, \
+                mock.patch("builtins.print", lambda *a, **k: ciktilar.append(a[0])):
+            tg.main()
+        return af, gez, ciktilar
+
+    def test_arama_bayragi_olmadan_foryou_gezisine_gider(self):
+        af, gez, ciktilar = self._calistir(["--dakika", "1"])
+        af.assert_not_called()
+        self.assertEqual(gez.call_count, 1)
+        args = gez.call_args[0]
+        self.assertEqual(args[0], 1060.0)          # bitis = baslangic + 60 sn
+        self.assertEqual(args[1], "foryou")
+        self.assertEqual(args[2], "feed")
+        self.assertEqual(args[3], tg.durum)
+        self.assertEqual(gez.call_args[1], {"kurtar": tg.akis_kurtar})
+        self.assertEqual(ciktilar[-1], '{"ozet": "0 video izlendi", "dakika": 1.0, "aday": 0, "begendi": 0, "yorum": 0}')
+
+    def test_arama_bayragi_ile_once_arama_yarisi_sonra_foryou(self):
+        af, gez, _ = self._calistir(["--dakika", "2", "--arama", "linux,ubuntu", "--arama-oran", "0.5"])
+        af.assert_called_once()
+        a = af.call_args[0]
+        self.assertEqual(a[0], 1060.0)  # 2 dk = 120 sn, yarım süre 60 sn
+        self.assertEqual(a[1], 1120.0)
+        self.assertEqual(a[2], ["linux", "ubuntu"])
+        self.assertEqual(gez.call_count, 1)
+        self.assertEqual(gez.call_args[0][1], "foryou")
+
+    def test_arama_bayragi_verilince_oran_verilmezse_yarim_eski_sure_kullanilir(self):
+        af, _, _ = self._calistir(["--dakika", "2", "--arama", "linux"])
+        self.assertEqual(af.call_args[0][0], 1060.0)
+
+    def test_aramada_durulursa_for_you_gezisi_calismaz(self):
+        with mock.patch.object(tg, "ekran", lambda: ({"com.zhiliaoapp.musically"},
+                                                      ["For You", "Like video 2", "Comment 4", "u profile",
+                                                       "Linux terminal tips for beginners long"])), \
+                mock.patch.object(tg, "medya_hazirla"), \
+                mock.patch.object(tg.time, "time", lambda: 1000.0), \
+                mock.patch.object(tg.time, "sleep", lambda s: None), \
+                mock.patch.object(tg, "cagir", lambda *a, **k: {"data": {"success": True}}), \
+                mock.patch.object(tg.sys, "argv", ["tiktok_gez.py", "--dakika", "2", "--arama", "linux"]), \
+                mock.patch.object(tg, "arama_fazi", return_value=(False, "arama testi durdu")), \
+                mock.patch.object(tg, "_gez") as gez, \
+                mock.patch("builtins.print") as yazdir:
+            tg.main()
+        gez.assert_not_called()
+        self.assertTrue(any("Durdu: arama testi durdu" in str(c) for c in yazdir.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()
