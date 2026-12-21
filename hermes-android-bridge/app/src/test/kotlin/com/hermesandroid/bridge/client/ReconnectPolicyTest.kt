@@ -113,22 +113,41 @@ class ReconnectPolicyTest {
 
     /**
      * Persistent slow retry after fast-budget exhaustion on a transport
-     * failure: always the max backoff, indefinitely, and it consumes no
-     * budgeted attempt — so the policy stays exhausted (only reset or a
-     * stable session refills it) while RelayClient keeps dialling.
+     * failure: starts at the max backoff, doubles to the slow cap and stays
+     * there indefinitely, and it consumes no budgeted attempt — so the policy
+     * stays exhausted (only reset or a stable session refills it) while
+     * RelayClient keeps dialling.
      */
     @Test
-    fun `slow retry after exhaustion stays at the max backoff and spends no attempt`() {
-        val policy = ReconnectPolicy(maxRetries = 3, maxBackoffMs = 30_000L)
+    fun `slow retry after exhaustion doubles to its cap and spends no attempt`() {
+        val policy = ReconnectPolicy(maxRetries = 3, maxBackoffMs = 30_000L, maxSlowBackoffMs = 120_000L)
 
         repeat(3) { policy.nextBackoffMs() }
         assertTrue(policy.isExhausted)
 
-        repeat(10) {
-            assertEquals(30_000L, policy.nextSlowBackoffMs())
-        }
+        assertEquals(
+            listOf(30_000L, 60_000L, 120_000L) + List(70) { 120_000L },
+            List(73) { policy.nextSlowBackoffMs() },
+        )
         assertEquals("slow retries must not consume the fast budget", 3, policy.attempts)
         assertTrue(policy.isExhausted)
+    }
+
+    @Test
+    fun `a stable session or a reset restarts the slow retry at the max backoff`() {
+        val policy = ReconnectPolicy(maxRetries = 1, maxBackoffMs = 30_000L, maxSlowBackoffMs = 120_000L)
+        policy.nextBackoffMs()
+        repeat(3) { policy.nextSlowBackoffMs() }
+
+        policy.onSessionEnded(durationMs = 1_000L)
+        assertEquals("a flapping session stays slow", 120_000L, policy.nextSlowBackoffMs())
+
+        policy.onSessionEnded(durationMs = 60_000L)
+        assertEquals(30_000L, policy.nextSlowBackoffMs())
+
+        policy.nextSlowBackoffMs()
+        policy.reset()
+        assertEquals(30_000L, policy.nextSlowBackoffMs())
     }
 
     @Test

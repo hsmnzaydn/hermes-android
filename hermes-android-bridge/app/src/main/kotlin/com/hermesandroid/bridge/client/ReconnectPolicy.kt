@@ -25,9 +25,11 @@ class ReconnectPolicy(
     private val maxBackoffMs: Long = 30_000L,
     private val baseBackoffMs: Long = 1_000L,
     private val stableSessionMs: Long = 60_000L,
+    private val maxSlowBackoffMs: Long = 120_000L,
 ) {
 
     private var attemptCount: Int = 0
+    private var slowCount: Int = 0
 
     val attempts: Int
         @Synchronized get() = attemptCount
@@ -59,12 +61,21 @@ class ReconnectPolicy(
      * This is deliberately not a budgeted [nextBackoffMs] call: it consumes
      * no attempt, so the counter stays at [maxRetries] (still exhausted,
      * still refillable only by [reset] or a stable session) while the
-     * caller keeps dialling every [maxBackoffMs] until the user disconnects
-     * or the relay returns. Auth failures (401/403) must never reach this:
-     * looping on a wrong/rotated code fixes nothing.
+     * caller keeps dialling until the user disconnects or the relay returns.
+     * Auth failures (401/403) must never reach this: looping on a
+     * wrong/rotated code fixes nothing.
+     *
+     * Starts at [maxBackoffMs] and doubles up to [maxSlowBackoffMs]: each
+     * slow attempt is an alarm that wakes a sleeping device, so a relay that
+     * stays down for hours (Mac asleep) costs a wake-up every two minutes,
+     * not every thirty seconds. A returning network redials at once anyway.
      */
     @Synchronized
-    fun nextSlowBackoffMs(): Long = maxBackoffMs
+    fun nextSlowBackoffMs(): Long {
+        val backoff = maxBackoffMs shl slowCount
+        if (backoff in 1 until maxSlowBackoffMs) slowCount++
+        return backoff.coerceIn(maxBackoffMs, maxSlowBackoffMs)
+    }
 
     /**
      * Report that a connection that had opened is now gone, having lasted
@@ -72,11 +83,12 @@ class ReconnectPolicy(
      */
     @Synchronized
     fun onSessionEnded(durationMs: Long) {
-        if (durationMs >= stableSessionMs) attemptCount = 0
+        if (durationMs >= stableSessionMs) reset()
     }
 
     @Synchronized
     fun reset() {
         attemptCount = 0
+        slowCount = 0
     }
 }

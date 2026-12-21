@@ -560,7 +560,7 @@ class TestRotationDuringHandshake:
     ):
         seen = {}
 
-        async def spy(state, raw):
+        async def spy(state, raw, ws=None):
             # The message loop is the only window in which the session is
             # published, so it is where the recorded code can be observed.
             seen["ws"] = state.phone_ws
@@ -606,7 +606,7 @@ class TestRotationDuringHandshake:
                     state.pairing_code = "NEWCODE"
                 return result
 
-            async def spy(published_state, raw):
+            async def spy(published_state, raw, ws=None):
                 seen["code"] = published_state.phone_ws_code
 
             monkeypatch.setattr(relay_mod, "_tokens_equal", rotating_equal)
@@ -1229,10 +1229,15 @@ class FakeWebSocket:
     def __init__(self, messages=(), heartbeat=None):
         self.messages = list(messages)
         self.heartbeat = heartbeat
+        self.headers = {}
         self.prepared = False
         self.closed = False
         self.close_calls = []
+        self.sent = []
         self._exception = RuntimeError("websocket blew up")
+
+    async def send_str(self, text):
+        self.sent.append(text)
 
     async def prepare(self, request):
         self.prepared = True
@@ -1413,10 +1418,29 @@ class TestHandleWsSession:
 
         assert returned is websocket[0]
         assert returned.prepared is True
-        assert returned.heartbeat == 15.0, "no heartbeat means a half-open socket looks connected"
+        assert returned.heartbeat == 30.0, "no heartbeat means a half-open socket looks connected"
+        assert returned.headers == {"X-Hermes-Keepalive": "1"}, "phone probes only relays that advertise it"
         assert "Phone connected from 203.0.113.9" in caplog.text
+        assert "Phone disconnected from 203.0.113.9 after 0s (close code None, RuntimeError)" in caplog.text
+        assert "websocket blew up" not in caplog.text, "exception text can carry the peer address"
         # the handler's finally block already ran by the time it returns
         assert state.phone_ws is None
+
+    def test_a_keepalive_probe_is_answered_on_its_own_socket_and_not_routed(
+        self, relay_mod, websocket, caplog
+    ):
+        self.messages = [ws_message(aiohttp.WSMsgType.TEXT, json.dumps({"type": "keepalive"}))]
+
+        async def scenario():
+            state = make_relay_state(relay_mod, pairing_code="PAIRCODE")
+            with caplog.at_level(logging.DEBUG, logger=LOGGER):
+                returned = await relay_mod._handle_ws(FakeRequest(headers=AUTH), state)
+            return returned
+
+        returned = run(scenario())
+
+        assert returned.sent == ['{"type":"keepalive_ack"}']
+        assert "missing request_id" not in caplog.text
 
     def test_a_ws_error_ends_the_session(self, relay_mod, websocket, caplog):
         self.messages = [ws_message(aiohttp.WSMsgType.ERROR)]

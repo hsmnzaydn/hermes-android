@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Format based on [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- **The relay connection survives a sleeping device and comes back without a Connect tap.** The reconnect backoff and OkHttp's ping timer run on uptime, which stops while the CPU is suspended, so on a tablet with the screen off a 30 s backoff could take hours and a half-open socket was never noticed. Reconnects and a 15-minute keepalive now run on a wall-clock `ELAPSED_REALTIME_WAKEUP` alarm (`setAndAllowWhileIdle`, no exact-alarm permission); a partial wake lock is held only from the alarm to the end of the dial or probe it triggers, always with a timeout. A connected device sends `{"type":"keepalive"}` to relays that advertise `X-Hermes-Keepalive: 1` on the upgrade response and drops the socket if no ack arrives in 10 s. A returning network dials a pending reconnect at once.
+- The accessibility service holds foreground for as long as a connection is wanted, including while reconnecting, and is promoted when the system binds it after the process already dialled. The process restarts after a reboot or an app update (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`).
+
+### Changed
+- The slow retry after the fast budget starts at 30 s and doubles to a 2-minute cap, so a relay that stays down for hours costs one wake-up every two minutes. A stable session or a manual Connect restarts it at 30 s.
+- The relay's phone heartbeat is 30 s (pong window 15 s) instead of 15 s, halving wake-ups on a sleeping phone, and the relay logs each phone disconnect with its duration, close code and error class.
+
+### Added
+- "Unrestricted battery" switch in the app: one system dialog exempts the bridge from battery optimization, so Doze neither cuts its network nor defers its alarms.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added
